@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     Builds FM27 Foot-Free CA (Rust x64 native hook + BepInEx 6 .NET 6 loader),
     verifies PE headers & privacy hygiene, and packages BOTH ready-to-install ZIP releases:
@@ -17,7 +17,12 @@ $ErrorActionPreference = "Stop"
 
 $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 $DistDir = Join-Path $RepoRoot "dist"
-$StageRoot = Join-Path $RepoRoot "target\release-stage"
+$CargoTargetDir = if ([string]::IsNullOrWhiteSpace($env:CARGO_TARGET_DIR)) {
+    Join-Path $RepoRoot "target"
+} else {
+    $env:CARGO_TARGET_DIR
+}
+$StageRoot = Join-Path $CargoTargetDir "release-stage"
 
 function Invoke-Checked {
     param(
@@ -124,7 +129,7 @@ try {
     Pop-Location
 }
 
-$HookDll = Join-Path $RepoRoot "target\release\fm27_foot_ca_hook.dll"
+$HookDll = Join-Path $CargoTargetDir "release\fm27_foot_ca_hook.dll"
 Assert-PeBinary -Path $HookDll -Label "fm27_foot_ca_hook.dll"
 Assert-NoPrivatePathLeak -Path $HookDll -Label "fm27_foot_ca_hook.dll"
 
@@ -186,6 +191,7 @@ $variants = @(
 )
 
 $zipPaths = @()
+Add-Type -AssemblyName System.IO.Compression
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 foreach ($v in $variants) {
     $vStage = Join-Path $StageRoot $v.Name
@@ -203,13 +209,29 @@ foreach ($v in $variants) {
 
     $zipPath = Join-Path $DistDir "FM27FootCaFree-v$Version-$($v.Name)-win64.zip"
     if (Test-Path -LiteralPath $zipPath) { Remove-Item -Force $zipPath }
-    [System.IO.Compression.ZipFile]::CreateFromDirectory($vStage, $zipPath, [System.IO.Compression.CompressionLevel]::Optimal, $false)
+    # Build ZIP with explicit forward-slash entry names (PKWARE APPNOTE §4.4.17.1; PowerShell 5.1 CreateFromDirectory emits backslashes).
+    $zipArchive = [System.IO.Compression.ZipFile]::Open($zipPath, [System.IO.Compression.ZipArchiveMode]::Create)
+    try {
+        $stagePrefix = $vStage.TrimEnd('\', '/') + '\'
+        $stageFiles = Get-ChildItem -LiteralPath $vStage -Recurse -File | Sort-Object -Property FullName
+        foreach ($sf in $stageFiles) {
+            $relPosix = $sf.FullName.Substring($stagePrefix.Length).Replace('\', '/')
+            [void][System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile(
+                $zipArchive,
+                $sf.FullName,
+                $relPosix,
+                [System.IO.Compression.CompressionLevel]::Optimal
+            )
+        }
+    } finally {
+        $zipArchive.Dispose()
+    }
     $zipPaths += $zipPath
 }
 
-# 4. Write SHA256SUMS.txt
+# 4. Write SHA256SUMS.txt covering only artifacts present in dist/ (passes `sha256sum -c SHA256SUMS.txt`)
 $sumLines = @()
-foreach ($f in ($zipPaths + @($PluginDll, $HookDll))) {
+foreach ($f in $zipPaths) {
     $hash = (Get-FileHash -LiteralPath $f -Algorithm SHA256).Hash.ToLowerInvariant()
     $leaf = Split-Path -Leaf $f
     $sumLines += "$hash  $leaf"

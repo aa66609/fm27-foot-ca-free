@@ -59,7 +59,7 @@ public sealed class Plugin : BasePlugin
             switch (status)
             {
                 case 0:
-                    Log.LogInfo($"{PluginName} {PluginVersion} loaded — native worker started (config: {cfgPath}, log: {logPath})");
+                    Log.LogInfo($"{PluginName} {PluginVersion} background worker started — hook installation status will be written to {logPath} (config: {cfgPath})");
                     break;
                 case 1:
                     Log.LogWarning($"{PluginName} {PluginVersion} inactive — foot_ca_free.cfg is invalid or unreadable ({cfgPath}); fix the config and restart FM27. See {logPath} for details.");

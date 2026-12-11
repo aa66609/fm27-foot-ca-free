@@ -184,7 +184,7 @@ pub fn compute_dvar90(stored_ca: i16, best_pos: i8, positions: &[i8; 15]) -> f64
 
     let pos_tax = compute_pos_tax(positions);
     let tax_ded = (ca_adj / 4).min(pos_tax / 3);
-    (((ca_adj - tax_ded) as f64) / 20.0 + 6.0) * 5.0
+    ((((ca_adj - tax_ded) as f32) / 20.0f32 + 6.0f32) as f64) * 5.0
 }
 
 /// `F2_Naive(f_ref)`: preserves strong foot as-is, caps weak foot at `min(weak, f_ref_raw)`.
@@ -296,7 +296,7 @@ mod tests {
         st_only[12] = 20;
         assert_eq!(compute_pos_tax(&st_only), 0);
         let d_st = compute_dvar90(139, 12, &st_only);
-        assert!((d_st - 64.75).abs() < 1e-9);
+        assert_eq!(d_st, (((139.0f32 / 20.0f32 + 6.0f32) as f64) * 5.0));
 
         // Highly versatile player (GK+DC+DM+MC+AMC+ST = 20) -> pos_tax saturates at 100
         let mut versatile = [1i8; 15];
@@ -304,9 +304,14 @@ mod tests {
             versatile[idx] = 20;
         }
         assert_eq!(compute_pos_tax(&versatile), 100);
-        // CA 160, tax_ded = min(40, 33) = 33 -> ((160 - 33)/20 + 6)*5 = 61.75 (Neon B-1 repro!)
+        // CA 160, tax_ded = min(40, 33) = 33 -> ((160 - 33)f32/20f32 + 6f32)*5 = 61.75 (Neon B-1 repro!)
         let d_vers = compute_dvar90(160, 12, &versatile);
-        assert!((d_vers - 61.75).abs() < 1e-9);
+        assert_eq!(d_vers, (((127.0f32 / 20.0f32 + 6.0f32) as f64) * 5.0));
+
+        // Native f32 intermediate parity (0x1817B6B2B): CA=112, tax=0 -> ((112f32/20f32 + 6f32) as f64)*5.0 = 58.00000190734863 > 58.0
+        let d_112 = compute_dvar90(112, 12, &st_only);
+        assert_eq!(d_112, ((((112.0f32) / 20.0f32 + 6.0f32) as f64) * 5.0));
+        assert!(d_112 > 58.0);
     }
 
     #[test]

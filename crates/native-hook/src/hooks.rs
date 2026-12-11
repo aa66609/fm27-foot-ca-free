@@ -2,22 +2,24 @@
 //!
 //! Strictly avoids hooking `FUN_1817b6040` (which breaks `fm27-studio`'s `ca_allocator_current`
 //! `[rsp+0x580] == base+0x17BC653` guard and misses `param_8` `asStack_ea`).
-//! Implements every converged Round-2 (`R2-01`..`R2-11`) invariant:
+//! Implements every converged Round-2 (`R2-01`..`R2-11`) & Tri-Review (`B1`..`B3`, `A3`, `A5`) invariant:
 //! - Strict PE identity gate (`TS=0x6B132166`, `SOI=0x17FCC000`) + exact 19B prologue checks.
+//! - Publish `RUNTIME` BEFORE activating any live hook patch inside a single thread-quiesced window (`B1`/`B2`).
 //! - Never mutates live `param_1` in `0x17B2410` (always evaluates on `0x50`B stack `shadow_bpd`).
-//! - Pre-resolves `best_pos (+0x270)` on untouched real feet before spoofing in `0x17BC2D0`.
-//! - Selects virtual feet via exact `dVar90` + boundary dual-shadow check (`|strong - dVar90| <= 5`).
+//! - Pre-resolves `best_pos (+0x270)` on untouched real feet via vanilla `orig_rca` before spoofing (`B3`).
+//! - Selects virtual feet via exact `dVar90` + boundary dual-shadow check (`|strong - dVar90| <= 5`),
+//!   stripping active non-foot temporary modifiers (`player + 0x1B8`) from post-alloc probes (`A3`).
 //! - Passes `param_3 = 1` (`step/20 == 0` foot freeze) and forwards `param_4`/`param_5` verbatim.
 //! - RAII-guards `player + 0x1B8` (`param_2[0x37]`) temp modifiers against `#39/#40` clobbering.
 //! - Copies back ONLY non-foot attribute slots (`15..39` and `41..69`) into live `param_1`.
 
 use std::cell::Cell;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use fm27_foot_ca_core::math::{
-    ATTR_IDX_LEFT_FOOT, ATTR_IDX_RIGHT_FOOT, BPD_ATTRS_OFFSET, BPD_SIZE, NATIVE_POS_EVAL_ORDER,
-    compute_dvar90, f2_naive_feet, f2_strong100_feet, select_allocator_feet,
+    ATTR_BLOCK_LEN, ATTR_IDX_LEFT_FOOT, ATTR_IDX_RIGHT_FOOT, BPD_ATTRS_OFFSET, BPD_SIZE,
+    NATIVE_POS_EVAL_ORDER, compute_dvar90, f2_naive_feet, f2_strong100_feet, select_allocator_feet,
 };
 use fm27_foot_ca_core::{FootCaConfig, FootCaMode, FootCaScope};
 
@@ -56,8 +58,8 @@ pub type AllocWrapperFn = extern "C" fn(*mut u8, *mut u8, u8, u8, *const u8);
 struct HookRuntime {
     module_base: usize,
     config: HotFootCaConfig,
-    rca_tramp: Trampoline19,
-    alloc_tramp: Trampoline19,
+    orig_rca_addr: AtomicUsize,
+    orig_alloc_addr: AtomicUsize,
 }
 
 static RUNTIME: OnceLock<HookRuntime> = OnceLock::new();
@@ -81,9 +83,11 @@ impl Drop for BoolResetGuard<'_> {
 
 /// RAII guard that snapshots `player + 0x1B8` (`param_2[0x37]` temp attribute modifier vector),
 /// zeros any modifier targeting slots `#39/#40` so virtual feet are never distorted or clobbered
-/// (`decomp_0x1817bc2d0.c:136, 251`), and allows clean rollback between dual-shadow trials.
+/// (`decomp_0x1817bc2d0.c:136, 251`), strips active non-foot modifiers for boundary RCA probes (`A3`),
+/// and allows clean rollback between dual-shadow trials.
 struct TempModFootGuard {
     data_ptr: *mut u16,
+    entry_count: usize,
     saved_foot_entries: Vec<(usize, u16)>,
     full_snapshot: Option<Vec<u16>>,
 }
@@ -92,6 +96,7 @@ impl TempModFootGuard {
     unsafe fn acquire(player_ptr: *mut u8, snapshot_all: bool) -> Self {
         let mut guard = Self {
             data_ptr: std::ptr::null_mut(),
+            entry_count: 0,
             saved_foot_entries: Vec::new(),
             full_snapshot: None,
         };
@@ -115,6 +120,7 @@ impl TempModFootGuard {
         let count = byte_len / 2;
         let ptr = begin as *mut u16;
         guard.data_ptr = ptr;
+        guard.entry_count = count;
 
         if snapshot_all {
             let mut full = Vec::with_capacity(count);
@@ -135,6 +141,35 @@ impl TempModFootGuard {
         }
 
         guard
+    }
+
+    /// Subtracts the currently active non-foot temporary modifiers (`player + 0x1B8`, post-alloc
+    /// including any clamped negative deltas written back at `decomp_0x1817bc2d0.c:251`) from a
+    /// boundary probe copy so `eval_cliff_safe_rca` scores true base allocated attributes (`A3`).
+    unsafe fn strip_current_non_foot_mods(&self, bpd: &mut [u8; BPD_SIZE]) {
+        if self.data_ptr.is_null() || self.entry_count == 0 {
+            return;
+        }
+        let mut seen = [false; ATTR_BLOCK_LEN];
+        for i in 0..self.entry_count {
+            let entry = unsafe { std::ptr::read_unaligned(self.data_ptr.add(i)) };
+            let attr_idx = (entry & 0xFF) as usize;
+            if attr_idx < 15
+                || attr_idx >= ATTR_BLOCK_LEN
+                || attr_idx == ATTR_IDX_LEFT_FOOT
+                || attr_idx == ATTR_IDX_RIGHT_FOOT
+                || seen[attr_idx]
+            {
+                continue;
+            }
+            // Match `decomp_0x1817bc2d0.c:231-241`: first entry for each slot wins.
+            seen[attr_idx] = true;
+            if entry > 0xFF {
+                let delta = ((entry >> 8) as u8 as i8) as i32;
+                let cur = (bpd[BPD_ATTRS_OFFSET + attr_idx] as i8) as i32;
+                bpd[BPD_ATTRS_OFFSET + attr_idx] = (cur - delta).clamp(1, 100) as i8 as u8;
+            }
+        }
     }
 
     /// Restores full vector state before running a second dual-shadow trial, re-zeroing foot deltas.
@@ -201,7 +236,8 @@ pub fn active_mode_code() -> u32 {
     LAST_MODE_CODE.load(Ordering::Relaxed)
 }
 
-/// Validates PE identity and installs the 2 native hooks on `game_plugin.dll`.
+/// Validates PE identity, prepares both trampolines, publishes `RUNTIME` BEFORE touching any live
+/// instruction byte (`B1`), and activates both patches in one thread-quiesced window (`B2`).
 #[cfg(windows)]
 pub fn install_hooks(module_base: usize, config: HotFootCaConfig) -> Result<(), String> {
     let pe = win32::read_pe_identity(module_base)
@@ -217,16 +253,17 @@ pub fn install_hooks(module_base: usize, config: HotFootCaConfig) -> Result<(), 
     let rca_addr = module_base + RVA_RCA_SOLVER;
     let alloc_addr = module_base + RVA_ALLOC_WRAPPER;
 
+    // Phase 1: Prepare both trampolines without modifying any byte of game_plugin.dll.
     let mut rca_tramp = unsafe {
-        Trampoline19::install(
+        Trampoline19::prepare(
             rca_addr,
             detour_rca_17b2410 as *const () as usize,
             Some(&PROLOGUE_17B2410),
         )?
     };
 
-    let alloc_tramp = match unsafe {
-        Trampoline19::install(
+    let mut alloc_tramp = match unsafe {
+        Trampoline19::prepare(
             alloc_addr,
             detour_alloc_17bc2d0 as *const () as usize,
             Some(&PROLOGUE_17BC2D0),
@@ -234,24 +271,29 @@ pub fn install_hooks(module_base: usize, config: HotFootCaConfig) -> Result<(), 
     } {
         Ok(t) => t,
         Err(e) => {
-            let _ = unsafe { rca_tramp.uninstall() };
+            unsafe { rca_tramp.discard_unarmed() };
             return Err(e);
         }
     };
 
+    // Publish RUNTIME + trampoline pointers with Release ordering BEFORE patching live code (B1).
     let initial_cfg = config.current(None);
     LAST_MODE_CODE.store(initial_cfg.mode.abi_code(), Ordering::Relaxed);
 
-    if RUNTIME
-        .set(HookRuntime {
-            module_base,
-            config,
-            rca_tramp,
-            alloc_tramp,
-        })
-        .is_err()
-    {
-        return Err("HookRuntime already initialized".to_string());
+    let rt = RUNTIME.get_or_init(|| HookRuntime {
+        module_base,
+        config,
+        orig_rca_addr: AtomicUsize::new(0),
+        orig_alloc_addr: AtomicUsize::new(0),
+    });
+    rt.orig_rca_addr
+        .store(rca_tramp.trampoline_addr(), Ordering::Release);
+    rt.orig_alloc_addr
+        .store(alloc_tramp.trampoline_addr(), Ordering::Release);
+
+    // Phase 2: Suspend sibling threads, verify Rip outside prologues, patch both tail-then-head (B2).
+    unsafe {
+        Trampoline19::activate_all_quiesced(&mut [&mut rca_tramp, &mut alloc_tramp])?;
     }
 
     logger::info(&format!(
@@ -264,12 +306,12 @@ pub fn install_hooks(module_base: usize, config: HotFootCaConfig) -> Result<(), 
 
 #[inline]
 fn orig_rca_fn(rt: &HookRuntime) -> RcaSolverFn {
-    unsafe { std::mem::transmute(rt.rca_tramp.trampoline_addr()) }
+    unsafe { std::mem::transmute(rt.orig_rca_addr.load(Ordering::Acquire)) }
 }
 
 #[inline]
 fn orig_alloc_fn(rt: &HookRuntime) -> AllocWrapperFn {
-    unsafe { std::mem::transmute(rt.alloc_tramp.trampoline_addr()) }
+    unsafe { std::mem::transmute(rt.orig_alloc_addr.load(Ordering::Acquire)) }
 }
 
 /// Evaluates scalar `F2-CliffSafe(f_ref) = min(R_Naive, R_Strong100)` on a stack copy of `bpd`.
@@ -310,12 +352,12 @@ fn eval_cliff_safe_rca(
     }
 }
 
-/// Exact port of `decomp_0x1817bc2d0.c:71-120` to resolve & cache `best_pos (+0x270)` on real feet.
-fn resolve_best_pos_if_needed(
-    rt: &HookRuntime,
+/// Exact port of `decomp_0x1817bc2d0.c:71-120` to resolve & cache `best_pos (+0x270)` on untouched
+/// real feet using vanilla `orig_rca` (`B3`: never rank multi-position players on spoofed feet!).
+fn resolve_best_pos_with_solver(
+    orig_rca: RcaSolverFn,
     player_ptr: *mut u8,
     stored_ca: i16,
-    f_ref_raw: i8,
 ) -> Option<i8> {
     let p_addr = player_ptr as usize;
     if !win32::is_range_writable(p_addr + ACTUAL_PLAYER_BEST_POS_OFFSET, 1)
@@ -327,7 +369,8 @@ fn resolve_best_pos_if_needed(
 
     let cached = unsafe { *(player_ptr.add(ACTUAL_PLAYER_BEST_POS_OFFSET) as *const i8) };
     if (0..15).contains(&cached) && cached != 1 {
-        let fam = unsafe { *(player_ptr.add(ACTUAL_PLAYER_ATTRS_OFFSET + cached as usize) as *const i8) };
+        let fam =
+            unsafe { *(player_ptr.add(ACTUAL_PLAYER_ATTRS_OFFSET + cached as usize) as *const i8) };
         if fam >= 12 {
             return Some(cached);
         }
@@ -345,7 +388,6 @@ fn resolve_best_pos_if_needed(
                 BPD_SIZE,
             );
         }
-        let orig_rca = orig_rca_fn(rt);
         let mut best_pos: i8 = -1;
         let mut best_rca: i16 = 0;
         let mut best_fam_fallback: i8 = 1;
@@ -359,7 +401,8 @@ fn resolve_best_pos_if_needed(
                 unsafe { *(player_ptr.add(ACTUAL_PLAYER_ATTRS_OFFSET + pos as usize) as *const i8) };
             let mut c16 = best_fam_fallback;
             if fam > 11 {
-                let r = eval_cliff_safe_rca(orig_rca, &live_bpd, stored_ca, pos, 0, f_ref_raw) as i16;
+                // Evaluate vanilla real-foot RCA directly (matching decomp_0x1817bc2d0.c:89).
+                let r = orig_rca(live_bpd.as_ptr(), stored_ca, pos, 0) as i16;
                 if r < best_rca {
                     best_fam_fallback = c21;
                 } else {
@@ -388,6 +431,15 @@ fn resolve_best_pos_if_needed(
         *(player_ptr.add(ACTUAL_PLAYER_BEST_POS_OFFSET) as *mut i8) = resolved;
     }
     Some(resolved)
+}
+
+#[inline]
+fn resolve_best_pos_if_needed(
+    rt: &HookRuntime,
+    player_ptr: *mut u8,
+    stored_ca: i16,
+) -> Option<i8> {
+    resolve_best_pos_with_solver(orig_rca_fn(rt), player_ptr, stored_ca)
 }
 
 #[inline]
@@ -503,7 +555,8 @@ extern "C" fn detour_alloc_17bc2d0(
         return;
     }
 
-    if cfg.scope == FootCaScope::HumanClub && !scope::is_player_in_human_club(rt.module_base, player_addr)
+    if cfg.scope == FootCaScope::HumanClub
+        && !scope::is_player_in_human_club(rt.module_base, player_addr)
     {
         orig_alloc(param_1, param_2, param_3, param_4, param_5);
         return;
@@ -525,8 +578,8 @@ extern "C" fn detour_alloc_17bc2d0(
         std::ptr::read_unaligned(param_2.add(ACTUAL_PLAYER_STORED_CA_OFFSET) as *const i16)
     };
 
-    // 1. Resolve & cache best_pos (+0x270) on untouched real feet BEFORE spoofing (`R2-01`).
-    let Some(best_pos) = resolve_best_pos_if_needed(rt, param_2, stored_ca, f_ref_raw) else {
+    // 1. Resolve & cache best_pos (+0x270) on untouched real feet via vanilla orig_rca (`B3`).
+    let Some(best_pos) = resolve_best_pos_if_needed(rt, param_2, stored_ca) else {
         orig_alloc(param_1, param_2, param_3, param_4, param_5);
         return;
     };
@@ -566,13 +619,15 @@ extern "C" fn detour_alloc_17bc2d0(
         );
 
         let mut winner = shadow_primary;
+        let mut chosen_feet = plan.primary;
 
-        // 4. Boundary Dual-Shadow Check (`R2-01`): if `max(lf, rf) < 100` within ±5.0 of `dVar90`,
-        //    check whether the alternate tuple lands closer to `stored_ca` under scalar F2-CliffSafe.
+        // 4. Boundary Dual-Shadow Check (`R2-01` + `A3`): if `max(lf, rf) < 100` within ±5.0 of `dVar90`,
+        //    strip active non-foot temporary modifiers from the probe copy and check whether the
+        //    alternate tuple lands closer to `stored_ca` under scalar F2-CliffSafe.
         if let Some(alt_feet) = plan.boundary_alt {
             let orig_rca = orig_rca_fn(rt);
-            // Measure post-alloc F2-CliffSafe RCA using real feet restored into a probe copy
             let mut probe_p = shadow_primary;
+            unsafe { mod_guard.strip_current_non_foot_mods(&mut probe_p) };
             probe_p[BPD_ATTRS_OFFSET + ATTR_IDX_LEFT_FOOT] = lf as u8;
             probe_p[BPD_ATTRS_OFFSET + ATTR_IDX_RIGHT_FOOT] = rf as u8;
             let rca_p = eval_cliff_safe_rca(orig_rca, &probe_p, 100, best_pos, 0, f_ref_raw) as i16;
@@ -588,6 +643,7 @@ extern "C" fn detour_alloc_17bc2d0(
                 orig_alloc(shadow_alt.as_mut_ptr(), param_2, 1, param_4, param_5);
 
                 let mut probe_a = shadow_alt;
+                unsafe { mod_guard.strip_current_non_foot_mods(&mut probe_a) };
                 probe_a[BPD_ATTRS_OFFSET + ATTR_IDX_LEFT_FOOT] = lf as u8;
                 probe_a[BPD_ATTRS_OFFSET + ATTR_IDX_RIGHT_FOOT] = rf as u8;
                 let rca_a =
@@ -596,6 +652,7 @@ extern "C" fn detour_alloc_17bc2d0(
 
                 if err_a < err_p {
                     winner = shadow_alt;
+                    chosen_feet = alt_feet;
                 } else if let Some(ref mp) = mods_primary {
                     unsafe { mod_guard.write_all(mp) };
                 }
@@ -607,7 +664,11 @@ extern "C" fn detour_alloc_17bc2d0(
         unsafe {
             let pre_off = BPD_ATTRS_OFFSET + 15; // 0x17
             let pre_len = ATTR_IDX_LEFT_FOOT - 15; // 24 bytes (slots 15..39)
-            std::ptr::copy_nonoverlapping(winner.as_ptr().add(pre_off), param_1.add(pre_off), pre_len);
+            std::ptr::copy_nonoverlapping(
+                winner.as_ptr().add(pre_off),
+                param_1.add(pre_off),
+                pre_len,
+            );
 
             let post_off = BPD_ATTRS_OFFSET + ATTR_IDX_RIGHT_FOOT + 1; // 0x31
             let post_len = 69 - (ATTR_IDX_RIGHT_FOOT + 1); // 28 bytes (slots 41..69)
@@ -624,8 +685,8 @@ extern "C" fn detour_alloc_17bc2d0(
                 "Active [0x17BC2D0]: alloc_hits={hits} mode={} scope={} pos={best_pos} ca={stored_ca} real_feet=({lf},{rf}) virt_feet=({},{})",
                 cfg.mode.format_value(),
                 cfg.scope.as_str(),
-                plan.primary.0,
-                plan.primary.1
+                chosen_feet.0,
+                chosen_feet.1
             ));
         }
     });
@@ -635,12 +696,51 @@ extern "C" fn detour_alloc_17bc2d0(
 mod tests {
     use super::*;
 
+    extern "C" fn mock_dc_st_vanilla_rca(
+        bpd: *const u8,
+        _ca: i16,
+        pos: i8,
+        _ignore_fam: u8,
+    ) -> u64 {
+        // Reproduces Codex B3 counterexample: DC=20, ST=20, real feet=(100,100) -> ST=159 > DC=155;
+        // whereas spoofed feet=(100,5) -> DC=131 > ST=125!
+        let lf = unsafe { *bpd.add(BPD_ATTRS_OFFSET + ATTR_IDX_LEFT_FOOT) } as i8;
+        let rf = unsafe { *bpd.add(BPD_ATTRS_OFFSET + ATTR_IDX_RIGHT_FOOT) } as i8;
+        let both_100 = lf == 100 && rf == 100;
+        match (pos, both_100) {
+            (3, true) => 155,  // DC on real feet
+            (12, true) => 159, // ST on real feet (vanilla winner!)
+            (3, false) => 131, // DC on spoofed feet
+            (12, false) => 125, // ST on spoofed feet
+            _ => 10,
+        }
+    }
+
     #[test]
-    fn temp_mod_foot_guard_isolates_only_foot_slots_and_restores_on_drop() {
+    fn resolve_best_pos_uses_real_foot_vanilla_rca_on_dc_st_counterexample() {
+        let mut player = vec![0u8; 0x300];
+        player[ACTUAL_PLAYER_BEST_POS_OFFSET] = (-1i8) as u8;
+        for i in 0..15 {
+            player[ACTUAL_PLAYER_ATTRS_OFFSET + i] = 1;
+        }
+        player[ACTUAL_PLAYER_ATTRS_OFFSET + 3] = 20; // DC
+        player[ACTUAL_PLAYER_ATTRS_OFFSET + 12] = 20; // ST
+        player[scope::ACTUAL_PLAYER_BPD_OFFSET + BPD_ATTRS_OFFSET + ATTR_IDX_LEFT_FOOT] = 100;
+        player[scope::ACTUAL_PLAYER_BPD_OFFSET + BPD_ATTRS_OFFSET + ATTR_IDX_RIGHT_FOOT] = 100;
+
+        let best = resolve_best_pos_with_solver(mock_dc_st_vanilla_rca, player.as_mut_ptr(), 140)
+            .expect("resolve best_pos");
+        assert_eq!(best, 12, "vanilla real-foot ranking must pick ST (12), not DC (3)");
+        assert_eq!(player[ACTUAL_PLAYER_BEST_POS_OFFSET] as i8, 12);
+    }
+
+    #[test]
+    fn temp_mod_foot_guard_isolates_feet_and_strips_current_non_foot_mods() {
         // Synthetic player buffer with temp modifier vector at +0x1B8:
-        // entries: (slot 16 Dribbling, +3), (slot 39 LF, +4), (slot 40 RF, -2)
-        let mut entries: [u16; 3] = [
-            (16u16) | ((3i8 as u8 as u16) << 8),
+        // entries: (slot 16 Dribbling, +10), (slot 17 Finishing, -4), (slot 39 LF, +4), (slot 40 RF, -2)
+        let mut entries: [u16; 4] = [
+            (16u16) | ((10i8 as u8 as u16) << 8),
+            (17u16) | (((-4i8) as u8 as u16) << 8),
             (ATTR_IDX_LEFT_FOOT as u16) | ((4i8 as u8 as u16) << 8),
             (ATTR_IDX_RIGHT_FOOT as u16) | (((-2i8) as u8 as u16) << 8),
         ];
@@ -654,25 +754,35 @@ mod tests {
 
         {
             let guard = unsafe { TempModFootGuard::acquire(player.as_mut_ptr(), true) };
-            // Non-foot entry untouched, both foot deltas zeroed (<= 0xFF so bc2d0 skips them)
-            assert_eq!(entries[0], (16u16) | ((3u16) << 8));
-            assert_eq!(entries[1], ATTR_IDX_LEFT_FOOT as u16);
-            assert_eq!(entries[2], ATTR_IDX_RIGHT_FOOT as u16);
+            // Non-foot entries untouched, both foot deltas zeroed (<= 0xFF so bc2d0 skips them)
+            assert_eq!(entries[0], (16u16) | ((10u16) << 8));
+            assert_eq!(entries[2], ATTR_IDX_LEFT_FOOT as u16);
+            assert_eq!(entries[3], ATTR_IDX_RIGHT_FOOT as u16);
+
+            // Simulate post-alloc probe with +10 baked into slot 16 (base 60 -> 70) and -4 baked into slot 17 (base 5 -> 1)
+            let mut probe = [50u8; BPD_SIZE];
+            probe[BPD_ATTRS_OFFSET + 16] = 70;
+            probe[BPD_ATTRS_OFFSET + 17] = 1;
+            probe[BPD_ATTRS_OFFSET + ATTR_IDX_LEFT_FOOT] = 100;
+            unsafe { guard.strip_current_non_foot_mods(&mut probe) };
+            assert_eq!(probe[BPD_ATTRS_OFFSET + 16], 60);
+            assert_eq!(probe[BPD_ATTRS_OFFSET + 17], 5);
+            assert_eq!(probe[BPD_ATTRS_OFFSET + ATTR_IDX_LEFT_FOOT], 100);
 
             // Simulate non-foot mutation during trial 1, then rollback for dual-shadow trial 2
             entries[0] = (16u16) | ((1u16) << 8);
             unsafe { guard.restore_for_retry() };
-            assert_eq!(entries[0], (16u16) | ((3u16) << 8));
-            assert_eq!(entries[1], ATTR_IDX_LEFT_FOOT as u16);
+            assert_eq!(entries[0], (16u16) | ((10u16) << 8));
+            assert_eq!(entries[2], ATTR_IDX_LEFT_FOOT as u16);
         }
 
         // After Drop, both foot modifiers are restored bit-for-bit!
         assert_eq!(
-            entries[1],
+            entries[2],
             (ATTR_IDX_LEFT_FOOT as u16) | ((4i8 as u8 as u16) << 8)
         );
         assert_eq!(
-            entries[2],
+            entries[3],
             (ATTR_IDX_RIGHT_FOOT as u16) | (((-2i8) as u8 as u16) << 8)
         );
     }

@@ -118,6 +118,9 @@ pub fn resolve_player_playing_club(base: usize, player_root: usize) -> Option<us
     if read_u64_safe(con)? as usize != base + RVA_FULL_VTABLE {
         return None;
     }
+    if read_u64_safe(con + CONTRACT_PERSON_OFFSET)? as usize != person {
+        return None;
+    }
     let team = read_u64_safe(con + CONTRACT_TEAM_OFFSET)? as usize;
     if read_u64_safe(team)? as usize != base + RVA_TEAM_VTABLE {
         return None;
@@ -212,6 +215,17 @@ mod tests {
         assert_eq!(
             resolve_player_playing_club(base, player.as_ptr() as usize),
             Some(club_b.as_ptr() as usize)
+        );
+
+        // Detach loan & corrupt FULL_CONTRACT owner pointer -> must be rejected cleanly (A4)
+        player[ACTUAL_PLAYER_PERSON_OFFSET + PERSON_LOAN_LINK_OFFSET
+            ..ACTUAL_PLAYER_PERSON_OFFSET + PERSON_LOAN_LINK_OFFSET + 8]
+            .copy_from_slice(&0u64.to_le_bytes());
+        full_con[CONTRACT_PERSON_OFFSET..CONTRACT_PERSON_OFFSET + 8]
+            .copy_from_slice(&0xDEAD_BEEFu64.to_le_bytes());
+        assert_eq!(
+            resolve_player_playing_club(base, player.as_ptr() as usize),
+            None
         );
     }
 }

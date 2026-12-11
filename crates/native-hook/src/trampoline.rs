@@ -3,6 +3,12 @@
 //! Both FM27 `27.2.0` targets (`0x17B2410` and `0x17BC2D0`) begin with an identical 19-byte
 //! RIP-independent prologue (`8× push` + `sub rsp, imm32`), allowing zero-relocation detours
 //! anywhere in the 64-bit address space without ±2 GiB near-allocation failure risks.
+//!
+//! Two-phase installation (`prepare` -> publish runtime -> `activate_all_quiesced`) guarantees:
+//! 1. `RUNTIME` is fully initialized BEFORE any live instruction byte is overwritten (`B1`).
+//! 2. All sibling threads are suspended with `Rip` verified outside `[target..target+19)`,
+//!    tail bytes `[2..19]` are written before head `[0..2]`, and rollback occurs inside the same
+//!    quiesced window without freeing trampoline pages (`B2`).
 
 use crate::win32;
 
@@ -29,11 +35,12 @@ pub fn encode_entry_patch(detour: usize) -> [u8; PATCH_LEN] {
     patch
 }
 
-/// Active installed 19-byte x64 inline detour with executable trampoline to call the original function.
+/// Prepared or active 19-byte x64 inline detour with executable trampoline to call the original function.
 pub struct Trampoline19 {
     target_addr: usize,
     trampoline_ptr: *mut u8,
     original_bytes: [u8; PATCH_LEN],
+    entry_patch: [u8; PATCH_LEN],
     installed: bool,
 }
 
@@ -41,14 +48,16 @@ unsafe impl Send for Trampoline19 {}
 unsafe impl Sync for Trampoline19 {}
 
 impl Trampoline19 {
-    /// Verifies exact 19-byte prologue, allocates an RX trampoline, and patches `target_addr`.
+    /// Phase 1: Verifies committed executable memory & exact 19-byte prologue, allocates & populates
+    /// the 33-byte `PAGE_EXECUTE_READ` trampoline page, and computes `entry_patch` WITHOUT writing
+    /// any byte to `target_addr`.
     ///
     /// # Safety
     /// `target_addr` must point to the start of a valid x64 function whose first 19 bytes are
     /// RIP-independent instructions matching `expected_prologue` (if `Some`), and `detour_addr`
     /// must be an ABI-compatible detour function.
     #[cfg(windows)]
-    pub unsafe fn install(
+    pub unsafe fn prepare(
         target_addr: usize,
         detour_addr: usize,
         expected_prologue: Option<&[u8; PATCH_LEN]>,
@@ -100,16 +109,67 @@ impl Trampoline19 {
         }
 
         let entry_patch = encode_entry_patch(detour_addr);
-        if let Err(e) = unsafe { win32::patch_code_bytes(target_addr, &entry_patch) } {
-            unsafe { win32::free_page(tramp_ptr) };
-            return Err(e);
-        }
-
         Ok(Self {
             target_addr,
             trampoline_ptr: tramp_ptr,
             original_bytes,
-            installed: true,
+            entry_patch,
+            installed: false,
+        })
+    }
+
+    /// Frees an unarmed trampoline page whose `target_addr` was never patched into live code.
+    #[cfg(windows)]
+    pub unsafe fn discard_unarmed(mut self) {
+        if !self.installed && !self.trampoline_ptr.is_null() {
+            unsafe { win32::free_page(self.trampoline_ptr) };
+            self.trampoline_ptr = std::ptr::null_mut();
+        }
+    }
+
+    /// Phase 2: Activates all prepared trampolines atomically inside ONE thread-quiesced window
+    /// (all sibling threads suspended with `Rip` verified outside `[target..target+19)`).
+    ///
+    /// If any patch fails, all earlier patches in the batch are restored while sibling threads
+    /// remain suspended, and trampoline pages are intentionally retained (never `VirtualFree`d).
+    #[cfg(windows)]
+    pub unsafe fn activate_all_quiesced(tramps: &mut [&mut Trampoline19]) -> Result<(), String> {
+        let ranges: Vec<(usize, usize)> = tramps.iter().map(|t| (t.target_addr, PATCH_LEN)).collect();
+
+        let batch_res = win32::with_quiesced_threads(&ranges, || -> Result<(), (usize, usize, u32)> {
+            for i in 0..tramps.len() {
+                if tramps[i].installed {
+                    continue;
+                }
+                match unsafe {
+                    win32::patch_code_bytes_no_alloc(tramps[i].target_addr, &tramps[i].entry_patch)
+                } {
+                    Ok(()) => {
+                        tramps[i].installed = true;
+                    }
+                    Err(win32_err) => {
+                        // Roll back already-patched targets while threads remain suspended;
+                        // deliberately do NOT call VirtualFree on live trampoline pages.
+                        for j in (0..i).rev() {
+                            if tramps[j].installed {
+                                let _ = unsafe {
+                                    win32::patch_code_bytes_no_alloc(
+                                        tramps[j].target_addr,
+                                        &tramps[j].original_bytes,
+                                    )
+                                };
+                                tramps[j].installed = false;
+                            }
+                        }
+                        return Err((i, tramps[i].target_addr, win32_err));
+                    }
+                }
+            }
+            Ok(())
+        })?;
+
+        batch_res.map_err(|(idx, addr, err)| {
+            format!("VirtualProtect(RWX) failed activating hook #{idx} at {addr:#x} (win32 err={err})")
         })
     }
 
@@ -118,13 +178,18 @@ impl Trampoline19 {
         self.trampoline_ptr as usize
     }
 
-    /// Restores the original 19 prologue bytes (used in tests; in-game hooks stay installed for process lifetime).
-    #[cfg(windows)]
-    pub unsafe fn uninstall(&mut self) -> Result<(), String> {
+    /// Restores the original 19 prologue bytes and frees the trampoline page.
+    /// Strictly test-only: in-game hooks stay installed for process lifetime and rollback never frees.
+    #[cfg(all(test, windows))]
+    pub unsafe fn uninstall_for_test(&mut self) -> Result<(), String> {
         if !self.installed {
             return Ok(());
         }
-        unsafe { win32::patch_code_bytes(self.target_addr, &self.original_bytes)? };
+        let ranges = [(self.target_addr, PATCH_LEN)];
+        let res = win32::with_quiesced_threads(&ranges, || unsafe {
+            win32::patch_code_bytes_no_alloc(self.target_addr, &self.original_bytes)
+        })?;
+        res.map_err(|e| format!("VirtualProtect(RWX) failed restoring {:#x} (err={e})", self.target_addr))?;
         self.installed = false;
         unsafe { win32::free_page(self.trampoline_ptr) };
         self.trampoline_ptr = std::ptr::null_mut();
@@ -149,18 +214,8 @@ mod tests {
     }
 
     #[test]
-    fn installs_intercepts_forwards_five_args_and_restores_cleanly() {
+    fn prepare_publish_activate_intercepts_five_args_and_restores_cleanly() {
         // Synthetic x64 function with an exact 19-byte RIP-independent prologue matching 0x17BC2D0:
-        //   41 57 41 56 41 55 41 54 56 57 55 53 48 81 EC A8 01 00 00   (19 bytes)
-        //   body: rax = rcx + rdx + r8 + r9 + [rsp + 0x1A8 + 0x40 + 0x28]
-        //         (8 pushes = 0x40 bytes, sub rsp 0x1A8 -> original [rsp+0x28] is now at [rsp+0x210])
-        //   48 89 C8                       mov rax, rcx
-        //   48 01 D0                       add rax, rdx
-        //   4C 01 C0                       add rax, r8
-        //   4C 01 C8                       add rax, r9
-        //   48 03 84 24 10 02 00 00        add rax, [rsp+0x210]
-        //   48 81 C4 A8 01 00 00           add rsp, 0x1A8
-        //   5B 5D 5F 5E 41 5C 41 5D 41 5E 41 5F C3
         let expected_prologue: [u8; PATCH_LEN] = [
             0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x81,
             0xEC, 0xA8, 0x01, 0x00, 0x00,
@@ -185,10 +240,10 @@ mod tests {
         let target_fn: FiveArgFn = unsafe { std::mem::transmute(page) };
         assert_eq!(target_fn(1, 2, 3, 4, 5), 15);
 
-        // Wrong prologue must be rejected cleanly
+        // Wrong prologue must be rejected cleanly during prepare
         let bad_expected = [0x90u8; PATCH_LEN];
         assert!(unsafe {
-            Trampoline19::install(
+            Trampoline19::prepare(
                 page as usize,
                 test_detour as *const () as usize,
                 Some(&bad_expected),
@@ -196,24 +251,32 @@ mod tests {
         }
         .is_err());
 
-        // Valid install -> detour adds +10 to arg3 -> sum becomes 25!
+        // Phase 1: Prepare leaves target_fn completely untouched!
         let mut tramp = unsafe {
-            Trampoline19::install(
+            Trampoline19::prepare(
                 page as usize,
                 test_detour as *const () as usize,
                 Some(&expected_prologue),
             )
-            .expect("trampoline install must succeed")
+            .expect("trampoline prepare must succeed")
         };
+        assert_eq!(target_fn(1, 2, 3, 4, 5), 15);
+
+        // Publish trampoline pointer BEFORE activation (eliminates B1 hook-before-publish race!)
         ORIG_TRAMP.store(tramp.trampoline_addr(), Ordering::Release);
         INTERCEPT_COUNT.store(0, Ordering::Relaxed);
 
+        // Phase 2: Quiesced activation -> detour adds +10 to arg3 -> sum becomes 25!
+        unsafe {
+            Trampoline19::activate_all_quiesced(&mut [&mut tramp])
+                .expect("quiesced activation must succeed");
+        }
         assert_eq!(target_fn(1, 2, 3, 4, 5), 25);
         assert_eq!(INTERCEPT_COUNT.load(Ordering::Relaxed), 1);
 
         // Uninstall restores exact original behavior (15)
         unsafe {
-            tramp.uninstall().expect("uninstall must succeed");
+            tramp.uninstall_for_test().expect("uninstall must succeed");
         }
         assert_eq!(target_fn(1, 2, 3, 4, 5), 15);
         assert_eq!(INTERCEPT_COUNT.load(Ordering::Relaxed), 1);

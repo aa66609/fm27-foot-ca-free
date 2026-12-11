@@ -81,7 +81,7 @@ pub extern "C" fn fm27_foot_ca_start(
 
 #[cfg(windows)]
 fn worker_main(hot_cfg: HotFootCaConfig) {
-    let deadline = Instant::now() + Duration::from_secs(60);
+    let deadline = Instant::now() + Duration::from_secs(300);
     let mut base = None;
     while Instant::now() < deadline {
         if let Some(b) = win32::find_module_base("game_plugin.dll") {
@@ -92,12 +92,14 @@ fn worker_main(hot_cfg: HotFootCaConfig) {
     }
 
     let Some(module_base) = base else {
-        logger::error("Timed out waiting 60s for game_plugin.dll to load — hooks not installed.");
+        logger::error("Timed out waiting 300s for game_plugin.dll to load — hooks not installed.");
+        STARTED.store(false, Ordering::Release);
         return;
     };
 
     if let Err(e) = hooks::install_hooks(module_base, hot_cfg) {
         logger::error(&format!("Failed to install hooks: {e}"));
+        STARTED.store(false, Ordering::Release);
     }
 }
 
