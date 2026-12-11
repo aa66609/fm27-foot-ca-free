@@ -5,7 +5,7 @@ pub mod math;
 use std::fmt;
 
 /// Recommended default configuration (`mode full`, `scope global`).
-pub const DEFAULT_FULL_CFG: &str = r#"# FM27 Foot-Free CA v1.0.0 — 徹底免腳版 (Full: 1/20)
+pub const DEFAULT_FULL_CFG: &str = r#"# FM27 Foot-Free CA v1.0.1 — 徹底免腳版 (Full: 1/20)
 # ------------------------------------------------------------------
 # 左右腳能力不佔用 CA（固定常駐版：不主動扣減或直接改寫球員存檔 CA，安全可反安裝）
 #
@@ -31,7 +31,7 @@ scope global
 "#;
 
 /// Mild balanced configuration preset (`mode mild`, `scope global`).
-pub const DEFAULT_MILD_CFG: &str = r#"# FM27 Foot-Free CA v1.0.0 — 溫和減稅版 (Mild: 10/20)
+pub const DEFAULT_MILD_CFG: &str = r#"# FM27 Foot-Free CA v1.0.1 — 溫和減稅版 (Mild: 10/20)
 # ------------------------------------------------------------------
 # 免除弱腳超過 10/20 的雙足 CA 稅（雙足怪約釋放 ~16 CA 屬性空間，並透過
 # F2-CliffSafe 消除慣用腳 < 20 的原版雙倍加權斷崖），不主動改寫球員存檔 CA。

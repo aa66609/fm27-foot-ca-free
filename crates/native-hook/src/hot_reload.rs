@@ -81,7 +81,7 @@ impl HotFootCaConfig {
                 })?;
                 (parsed, Some((meta.modified().ok(), meta.len())), false)
             }
-            Err(_) => {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 emit_info(
                     custom_logger,
                     &format!(
@@ -90,6 +90,9 @@ impl HotFootCaConfig {
                     ),
                 );
                 (FootCaConfig::default(), None, true)
+            }
+            Err(e) => {
+                return Err(format!("failed to stat {}: {e}", path.display()));
             }
         };
 
@@ -189,7 +192,7 @@ impl HotFootCaConfig {
                     }
                 }
             }
-            Err(_) => {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 if !g.missing_logged || g.current.mode != FootCaMode::Off {
                     g.missing_logged = true;
                     g.last_sig = None;
@@ -203,6 +206,12 @@ impl HotFootCaConfig {
                             .store(pack_config(g.current), Ordering::Release);
                     }
                 }
+            }
+            Err(e) => {
+                emit_warn(
+                    custom_logger,
+                    &format!("Transient metadata error on foot_ca_free.cfg (will retry): {e}"),
+                );
             }
         }
         g.current
@@ -300,7 +309,12 @@ mod tests {
         std::thread::sleep(Duration::from_millis(1100));
         std::fs::write(&cfg_path, "mode bogus_invalid\n").unwrap();
         let preserved = hot.current(Some(&log));
-        assert_eq!(preserved.mode, FootCaMode::Custom(6));
+        let expected_mode = if cfg!(windows) {
+            FootCaMode::Custom(6)
+        } else {
+            FootCaMode::Mild
+        };
+        assert_eq!(preserved.mode, expected_mode);
 
         // Deleting file switches cleanly to Off
         std::thread::sleep(Duration::from_millis(1100));

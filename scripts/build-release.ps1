@@ -8,7 +8,7 @@
 #>
 [CmdletBinding()]
 param(
-    [string]$Version = "1.0.0",
+    [string]$Version = "1.0.1",
     [string]$Fm27Dir = ""
 )
 
@@ -19,8 +19,10 @@ $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 $DistDir = Join-Path $RepoRoot "dist"
 $CargoTargetDir = if ([string]::IsNullOrWhiteSpace($env:CARGO_TARGET_DIR)) {
     Join-Path $RepoRoot "target"
+} elseif ([System.IO.Path]::IsPathRooted($env:CARGO_TARGET_DIR)) {
+    [System.IO.Path]::GetFullPath($env:CARGO_TARGET_DIR)
 } else {
-    $env:CARGO_TARGET_DIR
+    [System.IO.Path]::GetFullPath((Join-Path $RepoRoot $env:CARGO_TARGET_DIR))
 }
 $StageRoot = Join-Path $CargoTargetDir "release-stage"
 
@@ -212,7 +214,7 @@ foreach ($v in $variants) {
     # Build ZIP with explicit forward-slash entry names (PKWARE APPNOTE §4.4.17.1; PowerShell 5.1 CreateFromDirectory emits backslashes).
     $zipArchive = [System.IO.Compression.ZipFile]::Open($zipPath, [System.IO.Compression.ZipArchiveMode]::Create)
     try {
-        $stagePrefix = $vStage.TrimEnd('\', '/') + '\'
+        $stagePrefix = ((Resolve-Path -LiteralPath $vStage).Path.TrimEnd('\', '/') + '\')
         $stageFiles = Get-ChildItem -LiteralPath $vStage -Recurse -File | Sort-Object -Property FullName
         foreach ($sf in $stageFiles) {
             $relPosix = $sf.FullName.Substring($stagePrefix.Length).Replace('\', '/')
@@ -229,7 +231,7 @@ foreach ($v in $variants) {
     $zipPaths += $zipPath
 }
 
-# 4. Write SHA256SUMS.txt covering only artifacts present in dist/ (passes `sha256sum -c SHA256SUMS.txt`)
+# 4. Write LF-normalized SHA256SUMS.txt covering only artifacts present in dist/ (passes GNU sha256sum -c AND Perl shasum -a 256 -c)
 $sumLines = @()
 foreach ($f in $zipPaths) {
     $hash = (Get-FileHash -LiteralPath $f -Algorithm SHA256).Hash.ToLowerInvariant()
@@ -237,7 +239,7 @@ foreach ($f in $zipPaths) {
     $sumLines += "$hash  $leaf"
 }
 $sumsPath = Join-Path $DistDir "SHA256SUMS.txt"
-[System.IO.File]::WriteAllLines($sumsPath, $sumLines, (New-Object System.Text.UTF8Encoding($false)))
+[System.IO.File]::WriteAllText($sumsPath, (($sumLines -join "`n") + "`n"), (New-Object System.Text.UTF8Encoding($false)))
 
 Write-Host "`n=== BUILD COMPLETE ===" -ForegroundColor Green
 Get-Content -LiteralPath $sumsPath

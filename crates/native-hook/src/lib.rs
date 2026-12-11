@@ -55,7 +55,7 @@ pub extern "C" fn fm27_foot_ca_start(
     };
 
     logger::init(&log_path);
-    logger::info("FM27 Foot-Free CA v1.0.0 native hook starting...");
+    logger::info("FM27 Foot-Free CA v1.0.1 native hook starting...");
 
     let hot_cfg = match HotFootCaConfig::load_initial(cfg_path, None) {
         Ok(c) => c,

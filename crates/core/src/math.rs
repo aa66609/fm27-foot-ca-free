@@ -232,7 +232,7 @@ pub struct AllocatorFootPlan {
 pub fn select_allocator_feet(lf: i8, rf: i8, f_ref_raw: i8, dvar90: f64) -> AllocatorFootPlan {
     let naive = f2_naive_feet(lf, rf, f_ref_raw);
     let strong = lf.max(rf);
-    if strong >= 100 {
+    if strong == 100 {
         return AllocatorFootPlan {
             primary: naive,
             boundary_alt: None,

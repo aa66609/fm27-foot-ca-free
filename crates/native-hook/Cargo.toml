@@ -1,6 +1,6 @@
 [package]
 name = "fm27-foot-ca-hook"
-version = "1.0.0"
+version = "1.0.1"
 edition = "2024"
 description = "FM27 27.2.0 native x64 hook DLL implementing F2-CliffSafe foot-free CA on FUN_1817b2410 and FUN_1817bc2d0"
 

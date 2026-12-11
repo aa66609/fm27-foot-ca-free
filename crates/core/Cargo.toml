@@ -1,6 +1,6 @@
 [package]
 name = "fm27-foot-ca-core"
-version = "1.0.0"
+version = "1.0.1"
 edition = "2024"
 description = "FM27 Foot-Free CA core configuration parser, F2-CliffSafe decision math, and bit-exact RCA/allocator helpers"
 

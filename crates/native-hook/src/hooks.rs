@@ -2,9 +2,13 @@
 //!
 //! Strictly avoids hooking `FUN_1817b6040` (which breaks `fm27-studio`'s `ca_allocator_current`
 //! `[rsp+0x580] == base+0x17BC653` guard and misses `param_8` `asStack_ea`).
-//! Implements every converged Round-2 (`R2-01`..`R2-11`) & Tri-Review (`B1`..`B3`, `A3`, `A5`) invariant:
+//! Implements every converged Round-2 (`R2-01`..`R2-11`), Tri-Review (`B1`..`B3`, `A3`, `A5`),
+//! and `/boost` full-call-graph audit (`v1.0.1`) invariant:
 //! - Strict PE identity gate (`TS=0x6B132166`, `SOI=0x17FCC000`) + exact 19B prologue checks.
 //! - Publish `RUNTIME` BEFORE activating any live hook patch inside a single thread-quiesced window (`B1`/`B2`).
+//! - Capture exact caller return address via Win64 SEH-annotated `global_asm!` thunk on `0x17B2410`,
+//!   passing untouched vanilla real-foot RCA to cross-position ranking & paired injury-delta callers
+//!   (`0x37C61D7`, `0x17711F2`, and atomic 3-site group `{0x2F93AF5, 0x2F93B4E, 0x2F95435}`).
 //! - Never mutates live `param_1` in `0x17B2410` (always evaluates on `0x50`B stack `shadow_bpd`).
 //! - Pre-resolves `best_pos (+0x270)` on untouched real feet via vanilla `orig_rca` before spoofing (`B3`).
 //! - Selects virtual feet via exact `dVar90` + boundary dual-shadow check (`|strong - dVar90| <= 5`),
@@ -26,7 +30,9 @@ use fm27_foot_ca_core::{FootCaConfig, FootCaMode, FootCaScope};
 use crate::hot_reload::HotFootCaConfig;
 use crate::logger;
 use crate::scope;
-use crate::trampoline::{PATCH_LEN, Trampoline19};
+use crate::trampoline::PATCH_LEN;
+#[cfg(windows)]
+use crate::trampoline::Trampoline19;
 use crate::win32;
 
 pub const EXPECTED_PE_TIMESTAMP: u32 = 0x6B13_2166;
@@ -45,6 +51,23 @@ pub const PROLOGUE_17B2410: [u8; PATCH_LEN] = [
 pub const PROLOGUE_17BC2D0: [u8; PATCH_LEN] = [
     0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x81, 0xEC, 0xA8,
     0x01, 0x00, 0x00,
+];
+
+/// Caller return-address RVAs inside `game_plugin.dll` (`27.2.0+2531741`) that MUST receive
+/// untouched vanilla real-foot RCA from `FUN_1817b2410`:
+/// - `0x37C61D7`: `player_dev_loop` (`0x1837C61D2`) annual `best_pos (+0x270)` recalculation.
+///   Prevents cross-position `foot_w` inversion from corrupting `[player + 0x270]`, transfer
+///   valuation (`0x180CA6356`), `ACTUAL_PLAYER::vt[0x4C8]` (`0x1816F9840`), and `.fm` saves.
+/// - `0x17711F2`: `FUN_181770640` (`0x1817711ED`) position-retraining recommendation ranking.
+/// - `0x2F93AF5`, `0x2F93B4E`, `0x2F95435`: ALL THREE `FUN_182f91500` severe-injury permanent
+///   CA-loss call sites (`RCA_before` ×2 + `RCA_after` ×1). MUST remain an atomic group so
+///   `RCA_after - RCA_before` never mixes vanilla and foot-free scales!
+pub const RCA_VANILLA_PASSTHROUGH_RET_RVAS: [usize; 5] = [
+    0x37C_61D7,
+    0x177_11F2,
+    0x2F9_3AF5,
+    0x2F9_3B4E,
+    0x2F9_5435,
 ];
 
 const ACTUAL_PLAYER_TEMP_MODS_OFFSET: usize = 0x1B8; // param_2[0x37] -> std::vector<u16>*
@@ -79,6 +102,53 @@ impl Drop for BoolResetGuard<'_> {
     fn drop(&mut self) {
         self.0.set(false);
     }
+}
+
+/// Returns `true` iff `caller_ret_addr` belongs to a verified `game_plugin.dll` call site that
+/// requires untouched vanilla real-foot RCA (`best_pos` ranking, position retraining, or the
+/// atomic 3-site severe-injury `RCA_after - RCA_before` group).
+#[inline]
+pub fn should_passthrough_rca_caller(module_base: usize, caller_ret_addr: usize) -> bool {
+    let Some(rva) = caller_ret_addr.checked_sub(module_base) else {
+        return false;
+    };
+    RCA_VANILLA_PASSTHROUGH_RET_RVAS.contains(&rva)
+}
+
+// Win64 SEH-annotated entry thunk for `FUN_1817b2410` (`0x17B2410`).
+//
+// Because `Trampoline19` tail-jumps (`FF 25`) directly here without modifying `RSP`,
+// `[rsp]` on entry is the exact caller return address inside `game_plugin.dll`.
+// This thunk preserves `RCX/RDX/R8/R9`, allocates a 16-byte-aligned 40-byte Win64 frame
+// (`32B` shadow space + `8B` 5th arg), forwards `[rsp + 0x28]` as `caller_ret_addr`, and
+// registers valid `.pdata`/`.xdata` unwind metadata via `.seh_*` directives.
+#[cfg(all(windows, target_arch = "x86_64"))]
+std::arch::global_asm!(
+    ".text",
+    ".p2align 4",
+    ".globl fm27_foot_ca_rca_entry",
+    ".seh_proc fm27_foot_ca_rca_entry",
+    "fm27_foot_ca_rca_entry:",
+    "sub rsp, 0x28",
+    ".seh_stackalloc 0x28",
+    ".seh_endprologue",
+    "mov rax, qword ptr [rsp + 0x28]",
+    "mov qword ptr [rsp + 0x20], rax",
+    "call {impl_fn}",
+    "add rsp, 0x28",
+    "ret",
+    ".seh_endproc",
+    impl_fn = sym detour_rca_17b2410_impl,
+);
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+unsafe extern "C" {
+    fn fm27_foot_ca_rca_entry(
+        param_1: *const u8,
+        param_2: i16,
+        param_3: i8,
+        param_4: u8,
+    ) -> u64;
 }
 
 /// RAII guard that snapshots `player + 0x1B8` (`param_2[0x37]` temp attribute modifier vector),
@@ -238,7 +308,7 @@ pub fn active_mode_code() -> u32 {
 
 /// Validates PE identity, prepares both trampolines, publishes `RUNTIME` BEFORE touching any live
 /// instruction byte (`B1`), and activates both patches in one thread-quiesced window (`B2`).
-#[cfg(windows)]
+#[cfg(all(windows, target_arch = "x86_64"))]
 pub fn install_hooks(module_base: usize, config: HotFootCaConfig) -> Result<(), String> {
     let pe = win32::read_pe_identity(module_base)
         .ok_or_else(|| format!("failed to read PE header at {module_base:#x}"))?;
@@ -257,7 +327,7 @@ pub fn install_hooks(module_base: usize, config: HotFootCaConfig) -> Result<(), 
     let mut rca_tramp = unsafe {
         Trampoline19::prepare(
             rca_addr,
-            detour_rca_17b2410 as *const () as usize,
+            fm27_foot_ca_rca_entry as *const () as usize,
             Some(&PROLOGUE_17B2410),
         )?
     };
@@ -297,7 +367,7 @@ pub fn install_hooks(module_base: usize, config: HotFootCaConfig) -> Result<(), 
     }
 
     logger::info(&format!(
-        "Installed FM27 27.2.0 Foot-Free CA hooks on game_plugin.dll @ {module_base:#x}: 0x17B2410 + 0x17BC2D0 (mode={}, scope={})",
+        "Installed FM27 27.2.0 Foot-Free CA v1.0.1 hooks on game_plugin.dll @ {module_base:#x}: 0x17B2410 + 0x17BC2D0 (mode={}, scope={})",
         initial_cfg.mode.format_value(),
         initial_cfg.scope.as_str()
     ));
@@ -332,7 +402,8 @@ fn eval_cliff_safe_rca(
     shadow_n[BPD_ATTRS_OFFSET + ATTR_IDX_RIGHT_FOOT] = n_rf as u8;
     let r_naive = orig(shadow_n.as_ptr(), current_ca, target_pos, ignore_fam);
 
-    if lf.max(rf) >= 100 {
+    // Match native `FUN_1817b14d0` (`0x1817B1683`): only exact `100` ('d') avoids the double-weight cliff.
+    if lf.max(rf) == 100 {
         return r_naive;
     }
 
@@ -456,20 +527,25 @@ fn should_apply_rca_scope(rt: &HookRuntime, cfg: FootCaConfig, bpd_ptr: usize) -
     }
 }
 
-/// Hook 1: `FUN_1817b2410` (Player RCA Fixed-Point Solver).
-extern "C" fn detour_rca_17b2410(
+/// Hook 1 implementation: `FUN_1817b2410` (Player RCA Fixed-Point Solver) with exact `caller_ret_addr`.
+#[cfg_attr(not(all(windows, target_arch = "x86_64")), allow(dead_code))]
+extern "C" fn detour_rca_17b2410_impl(
     param_1: *const u8,
     param_2: i16,
     param_3: i8,
     param_4: u8,
+    caller_ret_addr: usize,
 ) -> u64 {
     let Some(rt) = RUNTIME.get() else {
         return 10;
     };
     let orig = orig_rca_fn(rt);
 
-    let bypass = IN_RCA_DETOUR.with(|f| f.get()) || IN_ALLOC_DETOUR.with(|f| f.get());
-    if bypass || param_1.is_null() {
+    let bypass = IN_RCA_DETOUR.with(|f| f.get())
+        || IN_ALLOC_DETOUR.with(|f| f.get())
+        || param_1.is_null()
+        || should_passthrough_rca_caller(rt.module_base, caller_ret_addr);
+    if bypass {
         return orig(param_1, param_2, param_3, param_4);
     }
 
@@ -521,6 +597,7 @@ extern "C" fn detour_rca_17b2410(
 }
 
 /// Hook 2: `FUN_1817bc2d0` (CA-to-Attributes Allocator Wrapper).
+#[cfg_attr(not(all(windows, target_arch = "x86_64")), allow(dead_code))]
 extern "C" fn detour_alloc_17bc2d0(
     param_1: *mut u8,
     param_2: *mut u8,
@@ -621,7 +698,7 @@ extern "C" fn detour_alloc_17bc2d0(
         let mut winner = shadow_primary;
         let mut chosen_feet = plan.primary;
 
-        // 4. Boundary Dual-Shadow Check (`R2-01` + `A3`): if `max(lf, rf) < 100` within ±5.0 of `dVar90`,
+        // 4. Boundary Dual-Shadow Check (`R2-01` + `A3`): if `max(lf, rf) != 100` within ±5.0 of `dVar90`,
         //    strip active non-foot temporary modifiers from the probe copy and check whether the
         //    alternate tuple lands closer to `stored_ca` under scalar F2-CliffSafe.
         if let Some(alt_feet) = plan.boundary_alt {
@@ -717,6 +794,99 @@ mod tests {
     }
 
     #[test]
+    fn passthrough_filter_matches_exact_five_vanilla_call_sites() {
+        let base = 0x1_8000_0000usize;
+        // Annual best_pos recalc, position retraining, and ALL THREE atomic injury-delta sites
+        for rva in [0x37C_61D7, 0x177_11F2, 0x2F9_3AF5, 0x2F9_3B4E, 0x2F9_5435] {
+            assert!(
+                should_passthrough_rca_caller(base, base + rva),
+                "expected passthrough for RVA {rva:#x}"
+            );
+        }
+        // UI/IGE RCA preview & monthly growth cap MUST NOT be passed through
+        assert!(!should_passthrough_rca_caller(base, base + 0x16D_773A));
+        assert!(!should_passthrough_rca_caller(base, base + 0x37D_1BFC));
+        assert!(!should_passthrough_rca_caller(base, base - 16));
+    }
+
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[test]
+    fn win64_seh_asm_thunk_captures_exact_caller_ret_addr_and_forwards_four_args() {
+        static CAPTURED_RET: AtomicUsize = AtomicUsize::new(0);
+        static CAPTURED_SUM: AtomicU64 = AtomicU64::new(0);
+
+        extern "C" fn probe_impl(
+            p1: *const u8,
+            p2: i16,
+            p3: i8,
+            p4: u8,
+            caller_ret: usize,
+        ) -> u64 {
+            CAPTURED_RET.store(caller_ret, Ordering::Release);
+            let sum = (p1 as u64)
+                .wrapping_add(p2 as u16 as u64)
+                .wrapping_add(p3 as u8 as u64)
+                .wrapping_add(p4 as u64);
+            CAPTURED_SUM.store(sum, Ordering::Release);
+            0xCAFE_BABEu64
+        }
+
+        // Build an exact copy of our Win64 SEH thunk calling `probe_impl`, and a synthetic caller
+        // page that performs `call rax` at a known offset so we verify `[rsp]` == exact return site!
+        let page = win32::alloc_rw_page(4096).expect("alloc test code page");
+        // Thunk @ page + 0x00:
+        //   48 83 EC 28              sub rsp, 0x28
+        //   48 8B 44 24 28           mov rax, [rsp+0x28]
+        //   48 89 44 24 20           mov [rsp+0x20], rax
+        //   48 B8 <probe_impl u64>   mov rax, probe_impl
+        //   FF D0                    call rax
+        //   48 83 C4 28              add rsp, 0x28
+        //   C3                       ret
+        let mut thunk = Vec::new();
+        thunk.extend_from_slice(&[0x48, 0x83, 0xEC, 0x28]);
+        thunk.extend_from_slice(&[0x48, 0x8B, 0x44, 0x24, 0x28]);
+        thunk.extend_from_slice(&[0x48, 0x89, 0x44, 0x24, 0x20]);
+        thunk.extend_from_slice(&[0x48, 0xB8]);
+        thunk.extend_from_slice(&(probe_impl as *const () as u64).to_le_bytes());
+        thunk.extend_from_slice(&[0xFF, 0xD0, 0x48, 0x83, 0xC4, 0x28, 0xC3]);
+
+        // Caller @ page + 0x80:
+        //   48 83 EC 28              sub rsp, 0x28
+        //   48 B8 <thunk_addr u64>   mov rax, page+0x00
+        //   FF D0                    call rax          ; return address = page + 0x80 + 16!
+        //   48 83 C4 28              add rsp, 0x28
+        //   C3                       ret
+        let caller_off = 0x80usize;
+        let mut caller = Vec::new();
+        caller.extend_from_slice(&[0x48, 0x83, 0xEC, 0x28]);
+        caller.extend_from_slice(&[0x48, 0xB8]);
+        caller.extend_from_slice(&(page as u64).to_le_bytes());
+        caller.extend_from_slice(&[0xFF, 0xD0]);
+        let expected_ret = page as usize + caller_off + caller.len();
+        caller.extend_from_slice(&[0x48, 0x83, 0xC4, 0x28, 0xC3]);
+
+        unsafe {
+            std::ptr::copy_nonoverlapping(thunk.as_ptr(), page, thunk.len());
+            std::ptr::copy_nonoverlapping(caller.as_ptr(), page.add(caller_off), caller.len());
+            assert!(win32::make_page_rx(page, 0x100));
+        }
+
+        let caller_fn: RcaSolverFn = unsafe { std::mem::transmute(page.add(caller_off)) };
+        let rv = caller_fn(0x1000 as *const u8, 140, 12, 1);
+        assert_eq!(rv, 0xCAFE_BABEu64);
+        assert_eq!(CAPTURED_RET.load(Ordering::Acquire), expected_ret);
+        assert_eq!(CAPTURED_SUM.load(Ordering::Acquire), 0x1000 + 140 + 12 + 1);
+
+        // Also invoke the real `fm27_foot_ca_rca_entry` symbol (RUNTIME unset -> returns 10 safely)
+        assert_eq!(
+            unsafe { fm27_foot_ca_rca_entry(std::ptr::null(), 100, 12, 0) },
+            10
+        );
+
+        unsafe { win32::free_page(page) };
+    }
+
+    #[test]
     fn resolve_best_pos_uses_real_foot_vanilla_rca_on_dc_st_counterexample() {
         let mut player = vec![0u8; 0x300];
         player[ACTUAL_PLAYER_BEST_POS_OFFSET] = (-1i8) as u8;
@@ -730,7 +900,10 @@ mod tests {
 
         let best = resolve_best_pos_with_solver(mock_dc_st_vanilla_rca, player.as_mut_ptr(), 140)
             .expect("resolve best_pos");
-        assert_eq!(best, 12, "vanilla real-foot ranking must pick ST (12), not DC (3)");
+        assert_eq!(
+            best, 12,
+            "vanilla real-foot ranking must pick ST (12), not DC (3)"
+        );
         assert_eq!(player[ACTUAL_PLAYER_BEST_POS_OFFSET] as i8, 12);
     }
 
