@@ -1,0 +1,8 @@
+/target/
+/dist/
+/plugin/bin/
+/plugin/obj/
+*.log
+*.pdb
+.DS_Store
+Thumbs.db
