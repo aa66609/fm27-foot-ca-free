@@ -1,0 +1,98 @@
+name: Build & Release
+
+on:
+  push:
+    branches:
+      - main
+      - master
+    tags:
+      - "v*"
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTUP_TOOLCHAIN: stable
+
+jobs:
+  build-and-release:
+    name: Windows x64 Build, Test & Release
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Setup .NET SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+
+      - name: Run pure-source workspace unit tests
+        shell: powershell
+        run: |
+          cargo test --workspace
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Verify C# BepInEx 6 plugin build
+        shell: powershell
+        run: |
+          dotnet build plugin/FM27FootCaFree.Plugin.csproj -c Release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Run full release build and packaging
+        shell: powershell
+        run: |
+          if ($env:GITHUB_REF -like "refs/tags/v*") {
+            .\scripts\build-release.ps1 -Version $env:GITHUB_REF_NAME
+          } else {
+            .\scripts\build-release.ps1
+          }
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Verify dist artifacts and SHA-256 checksums
+        shell: powershell
+        run: |
+          $ErrorActionPreference = "Stop"
+          $zips = @(Get-ChildItem -Path "dist" -Filter "FM27FootCaFree-*.zip" -File)
+          if ($zips.Count -lt 3) { throw "Expected 3 dist/FM27FootCaFree-*.zip packages, found $($zips.Count)" }
+          if (-not (Test-Path -LiteralPath "dist/SHA256SUMS.txt")) { throw "Missing dist/SHA256SUMS.txt" }
+
+          foreach ($line in (Get-Content -LiteralPath "dist/SHA256SUMS.txt")) {
+            if ([string]::IsNullOrWhiteSpace($line)) { continue }
+            $parts = $line -split '\s+', 2
+            $expected = $parts[0].ToLowerInvariant()
+            $file = Join-Path "dist" $parts[1]
+            $actual = (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($actual -ne $expected) {
+              throw "SHA-256 mismatch for $($parts[1]): expected $expected, got $actual"
+            }
+          }
+          Write-Host "All dist artifacts and SHA-256 checksums verified."
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: fm27-foot-ca-free-win64
+          path: |
+            dist/FM27FootCaFree-*.zip
+            dist/SHA256SUMS.txt
+          retention-days: 14
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            dist/FM27FootCaFree-*.zip
+            dist/SHA256SUMS.txt

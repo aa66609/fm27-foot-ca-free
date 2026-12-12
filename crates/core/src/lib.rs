@@ -5,44 +5,10 @@ pub mod math;
 use std::fmt;
 
 /// Recommended default configuration (`mode full`, `scope global`).
-pub const DEFAULT_FULL_CFG: &str = r#"# FM27 Foot-Free CA v1.0.1 — 徹底免腳版 (Full: 1/20)
-# ------------------------------------------------------------------
-# 左右腳能力不佔用 CA（固定常駐版：不主動扣減或直接改寫球員存檔 CA，安全可反安裝）
-#
-# mode 可選項目（修改存檔後 1 秒內自動熱重載，無須重開遊戲）：
-#   full       — 徹底免腳版 (1/20)：不管弱腳幾分一律當 1 分算，天生雙足怪省最多 CA，
-#                且原版 1->9 弱腳訓練 100% 免費、完全不扣其他屬性。
-#   mild       — 溫和減稅版 (10/20)：免除弱腳 > 10 分之雙足稅（並透過 F2-CliffSafe
-#                消除原版慣用腳 < 20 的雙倍加權斷崖），屬性增幅溫和自然
-#                （註：原版弱腳訓練硬頂為 9 分，此模式下 1->9 練弱腳仍照原版計費）。
-#   custom N   — 自訂收費線 N (1..20，同樣套用 F2-CliffSafe 消除慣用腳 < 20 斷崖)。
-#   observe    — 純觀測模式（0 位元組修改，僅於 FM27FootCaFree.log 記錄命中計數）。
-#   off        — 暫時停用（100% 恢復純原版計算）。
-#
-# scope 可選項目：
-#   global     — 全世界公平生效（玩家球隊 + AI 球隊 + 未來隨機人；推薦常駐預設）。
-#   human_club — 僅套用玩家目前執教球隊之現役陣容（含租入、排除外租）；
-#                註：月度成長、位置訓練與屬性分配皆正常套用，唯遊戲 UI / 內置核武的
-#                RCA 預覽欄位因傳入堆疊副本仍顯示原版 RCA（欲連預覽一起更新請用 global）。
-# ------------------------------------------------------------------
-
-mode full
-scope global
-"#;
+pub const DEFAULT_FULL_CFG: &str = include_str!("../../../presets/foot_ca_free.full.cfg");
 
 /// Mild balanced configuration preset (`mode mild`, `scope global`).
-pub const DEFAULT_MILD_CFG: &str = r#"# FM27 Foot-Free CA v1.0.1 — 溫和減稅版 (Mild: 10/20)
-# ------------------------------------------------------------------
-# 免除弱腳超過 10/20 的雙足 CA 稅（雙足怪約釋放 ~16 CA 屬性空間，並透過
-# F2-CliffSafe 消除慣用腳 < 20 的原版雙倍加權斷崖），不主動改寫球員存檔 CA。
-# 想改為「徹底免腳版（連原版 1->9 練弱腳也 100% 免費）」，將下方改為 mode full 即可。
-#
-# scope 可選：global（全世界公平生效）或 human_club（僅玩家球隊；UI/IGE RCA 預覽仍為原版）
-# ------------------------------------------------------------------
-
-mode mild
-scope global
-"#;
+pub const DEFAULT_MILD_CFG: &str = include_str!("../../../presets/foot_ca_free.mild.cfg");
 
 /// Active foot-free calculation mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

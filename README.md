@@ -1,58 +1,161 @@
 # FM27 Foot-Free CA (`v1.0.1`)
 
-適用於 **Football Manager 27 (`27.2.0+2531741`)** 的輕量級 BepInEx 6 原生插件：讓**左右腳能力不再佔用球員 CA 屬性預算**，同時**絕不削弱單腳球星**、**不主動扣減或直接改寫球員存檔 CA**，並內建**雙版本**供玩家隨時切換。
+**English** · [繁體中文](docs/README.zh-TW.md) · [简体中文](docs/README.zh-CN.md) · [한국어](docs/README.ko.md) · [日本語](docs/README.ja.md)
+
+An open-source BepInEx 6 native plugin for **Football Manager 27 (`27.2.0+2531741`)** that removes (or lowers) the Current Ability (CA) attribute budget eaten up by left/right foot ratings. It leaves one-footed stars untouched, never reduces or directly rewrites saved CA, and ships with two built-in presets (**Full 1/20** and **Mild 10/20**) that hot-reload in ~1 second without restarting the game.
+
+![FM27 Foot-Free CA — Zero Weak-Foot CA Tax](assets/docs/banner-hero.png)
 
 ---
 
-## 雙版本選擇（修改 `foot_ca_free.cfg` 1 秒內熱重載）
+## Why vanilla FM27 penalizes two-footed players
 
-| 版本 / `mode` | 收費線 | 20/20 雙足前鋒釋放空間 | 原版 `1→9` 練弱腳免不免費？ | 適合對象 |
+In vanilla FM27's Recommended Current Ability (RCA) calculation and attribute allocator, weak-foot ability takes a heavy bite out of a player's CA budget:
+
+- A **20/20 two-footed striker** pays roughly **34–39 CA** just for their weak foot, leaving noticeably lower technical, mental, and physical attributes than a one-footed striker on the exact same CA.
+- Training a wonderkid's weak foot (`1 → 9`, the vanilla training cap) quietly drains other attributes over time to pay for the extra foot rating.
+- Players whose stronger foot is `< 20` (internal raw `< 100`) also hit a vanilla double-weighting cliff inside the native RCA solver.
+
+**FM27 Foot-Free CA** hooks the native RCA solver (`0x17B2410`) and attribute allocator (`0x17BC2D0`) using the **`F2-CliffSafe`** algorithm: weak-foot CA tax is removed cleanly on a stack shadow copy, real foot ratings and positional familiarity are never overwritten, and attributes naturally rebalance on each player's next monthly development tick.
+
+---
+
+## Choose your mode (hot-reloads within ~1s via `foot_ca_free.cfg`)
+
+Edit `foot_ca_free.cfg` at any time — changes hot-reload within ~1 second while FM27 is running (invalid syntax is ignored while keeping the last valid setup active; deleting the file switches cleanly to `mode off`).
+
+| Mode (`foot_ca_free.cfg`) | Billing Threshold | CA Freed (20/20 Striker) | Is Vanilla `1→9` Weak-Foot Training Free? | Best For |
 |---|---|---:|---|---|
-| **`mode full`**（徹底免腳版） | `1/20` | 約 **34～39 CA** | **✅ 100% 免費**（完全不扣其他屬性） | 想要左右腳徹底 0 成本、小牛練弱腳完全免費 |
-| **`mode mild`**（溫和減稅版） | `10/20` | 約 **16 CA** | ❌ 不免費（原版弱腳訓練硬頂為 `9/20`） | 想要幫天生雙足怪消掉額外稅（並一併消除慣用腳 `<20` 原版雙倍加權斷崖），數值保持寫實不膨脹 |
-| **`mode custom N`** | `N/20` (`1..20`) | 依 `N` 自訂 | 當 `N < 9` 時 `N→9` 免費 | 進階自訂收費線（同樣套用 `F2-CliffSafe` 消除慣用腳 `<20` 斷崖） |
-| **`mode observe`** | 僅觀測 | 0 | — | 首次安裝驗證日誌（0 位元組修改） |
-| **`mode off`** | 停用 | 0 | — | 暫時關閉並 100% 恢復純原版計算 |
+| **`mode full`** *(Full Foot-Free)* | `1/20` | **~34–39 CA** | **Yes — 100% free** (zero drain on other attributes) | Zero CA cost for footedness; wonderkid weak-foot training completely free |
+| **`mode mild`** *(Mild Relief)* | `10/20` | **~16 CA** | No *(vanilla training caps at `9/20`)* | Removing the extra tax on naturally two-footed players (plus fixing the strong-foot `< 20` cliff) while keeping attributes grounded |
+| **`mode custom N`** | `N/20` (`1..20`) | Scales with `N` | Free above `N` (`N→9` when `N < 9`) | Custom weak-foot threshold (still `F2-CliffSafe` protected) |
+| **`mode observe`** | Dry-run only | `0` | — | First-launch verification (0 mutations; logs hook hit counts only) |
+| **`mode off`** | Disabled | `0` | — | Temporarily returning to vanilla FM27 without uninstalling |
 
-### 作用範圍（`scope`）
-- **`scope global`**（預設）：全世界公平生效（玩家球隊 ＋ AI 球隊 ＋ 未來隨機人），涵蓋全部 29 處 RCA 呼叫點。
-- **`scope human_club`**：僅套用玩家目前執教球隊之現役陣容（納入租入／試訓／B 隊／業餘合約球員、排除外租與國家隊）。月度成長、位置訓練與屬性分配皆會正常套用免腳規則；唯遊戲 UI／內置核武的 RCA 預覽查詢（`get_property`）因傳入堆疊副本不含球會合約指標，會安全退回顯示原版 RCA（若想連 UI 預覽也一致請使用 `scope global`）。
+### Scope (`scope` directive)
+
+- **`scope global`** *(default)*: Applies worldwide across your club, AI clubs, and future newgens — covering all 29 native RCA call sites (applying Foot-Free CA to growth, allocation, and UI/In-Game Editor previews while passing the 5 protected `best_pos`, retraining, and severe-injury sites through to vanilla).
+- **`scope human_club`**: Applies only to active squad players currently playing for your managed club (recognizes all 6 club contract types — full, basic/amateur, loaned-in, trial, youth trial, and B-team — plus player-staff; excludes loaned-out players and national teams). Monthly growth, position training, and attribute allocation all apply normally; only UI / In-Game Editor RCA preview queries (`ACTUAL_PLAYER::get_property`) fall back to vanilla RCA because they pass a stack copy without club contract pointers (use `scope global` if you want UI previews to match too).
 
 ---
 
-## 安裝與使用方式
+## How it works under the hood
 
-1. 確認 FM27 已安裝 **BepInEx 6 (Unity IL2CPP)**。
-2. 依你的偏好下載對應版本壓縮包（兩包核心 DLL 完全相同，僅預設 `foot_ca_free.cfg` 不同）：
-   - **徹底免腳版（`1/20`）**：`FM27FootCaFree-v1.0.1-full-1of20-win64.zip`
-   - **溫和減稅版（`10/20`）**：`FM27FootCaFree-v1.0.1-mild-10of20-win64.zip`
-3. 直接解壓至 FM27 遊戲根目錄，確認檔案結構如下：
+```mermaid
+flowchart LR
+    A["game_plugin.dll (FM 27.2.0)"] --> B["PE Identity + 19B Prologue Gate"]
+    B --> C["RCA Solver Hook (0x17B2410)"]
+    B --> D["Allocator Hook (0x17BC2D0)"]
+
+    C --> E{"Caller Return-Address Filter"}
+    E -->|"best_pos / Retraining / Severe Injury (5 sites)"| F["Pass Through Vanilla Real-Foot RCA"]
+    E -->|"Growth / Allocation / UI Previews"| G["Stack Shadow Copy + F2-CliffSafe"]
+
+    D --> H["Pre-Resolve best_pos on Real Feet"]
+    H --> I["Lock param_3=1 + Guard +0x1B8 Foot Temp Mods"]
+    I --> J["Copy Back Non-Foot Slots Only (15-38, 41-68)"]
+
+    K["foot_ca_free.cfg (~1s Hot-Reload)"] -.-> C
+    K -.-> D
+```
+
+---
+
+## Installation
+
+1. Make sure **BepInEx 6 (Unity IL2CPP x64)** is installed in your FM27 root directory.
+2. Download the release package you want from [Releases](https://github.com/aa66609/fm27-foot-ca-free/releases):
+   - **All-in-One Bundle** *(contains both presets)*: `FM27FootCaFree-v1.0.1-all-in-one-win64.zip` — open either `1_Full_1of20` or `2_Mild_10of20` and copy its `BepInEx` folder into your FM27 root directory.
+   - **Direct Extract — Full (`1/20`)**: `FM27FootCaFree-v1.0.1-full-1of20-win64.zip` — extract directly into your FM27 root directory.
+   - **Direct Extract — Mild (`10/20`)**: `FM27FootCaFree-v1.0.1-mild-10of20-win64.zip` — extract directly into your FM27 root directory.
+   *(Both editions contain the exact same DLLs and all preset templates in `presets\`; only the default `foot_ca_free.cfg` differs.)*
+3. Confirm the final directory layout looks like this:
    ```text
-   <FM27 根目錄>\BepInEx\plugins\FM27FootCaFree\
-     ├── FM27FootCaFree.dll        (BepInEx 6 載入器)
-     ├── fm27_foot_ca_hook.dll     (x64 原生 Hook)
-     ├── foot_ca_free.cfg          (設定檔，修改後 1 秒自動熱重載)
-     └── presets\                  (內附 full / mild / observe 範本)
+   <FM27_GAME_DIR>\BepInEx\plugins\FM27FootCaFree\
+   ├── FM27FootCaFree.dll        # BepInEx 6 (.NET 6 IL2CPP) loader
+   ├── fm27_foot_ca_hook.dll     # x64 native Rust hook
+   ├── foot_ca_free.cfg          # Hot-reloading config (~1s)
+   └── presets\                  # full / mild / observe templates
    ```
-4. 啟動遊戲後可查看同目錄下的 `FM27FootCaFree.log` 確認掛鉤成功；雙足球員的屬性會在各自下一次月度更新日（1～28 天內）自動補漲，且不主動扣減或改寫既有存檔 CA（註：僅限 `CA <= 99` 的年輕／低級別成長期雙足球員，在屬性尚未補漲的首個重平衡月份，原版 `max_RCA + 1` 上限可能會暫時少漲 1 點正成長，補漲完成後的後續月份即恢復正常；`CA >= 100` 球員不受此分支影響）。
+4. Launch FM27 and load your save. Existing two-footed players will rebalance and gain attributes naturally on each player's next monthly update day (within 1–28 in-game days) with no manual save edits needed.
+   *(Edge-case note: for young or lower-division two-footed players with `CA <= 99`, vanilla's `max_RCA + 1` cap can hold positive CA growth back by 1 point during the single initial rebalancing month while attributes catch up; subsequent months proceed normally, and players with `CA >= 100` are unaffected.)*
 
 ---
 
-## 安全性與共存保證
+## Verifying installation via `FM27FootCaFree.log`
 
-- **零誤傷單腳球星與位置排名**：使用實證 `F2-CliffSafe` 演算法（保留原版單腳折扣、同時消除 `<100` 雙腳雙倍加權斷崖），並於年度 `best_pos` 重算（`0x1837C61D2`）、轉位置推薦（`0x1817711ED`）與重傷永久降 CA 全部三處（`0x182F93AF0`/`B49`/`5430`）自動透傳原版真實雙腳，絕不翻轉位置、汙染轉會估值或讓重傷多扣 CA。
-- **零漂移鎖腳**：分配器掛鉤（`0x17BC2D0`）強制設定原生 `param_3 = 1`（`step/20 == 0`），並於 stack 影子副本執行後僅拷回非腳屬性，絕不覆寫真實左右腳或位置熟練度。
-- **100% 存檔安全**：完全不修改存檔結構；若日後移除本 Mod，存檔可正常載入（不崩潰），多長出來的屬性會於下個月自然退回原版水準。
-- **完全共存**：
-  - **`fm27-studio`**：避開 `0x17B6040`（改掛 `0x17BC2D0` + `0x17B2410`），與 `ca_growth` 等全部 119 個 Hook 零重疊。
-  - **`fm27-engine-tuner`**：不寫越界屬性、不降存檔 CA，零觸發 `DISABLED` 鎖死且絕不造成明星 T2/T3 掉檔。
-  - **`fm27-jonukas-skin`**：零依賴、零熱鍵衝突。
-- **嚴格版本閘門**：僅在 `game_plugin.dll` PE `TimeDateStamp == 0x6B132166`、`SizeOfImage == 0x17FCC000` 且兩處 19B 函式入口完全吻合時才安裝 Hook，遊戲大改版時自動安全停用不閃退。
+After launching FM27 and advancing a day or opening a player profile, check `<FM27_GAME_DIR>\BepInEx\plugins\FM27FootCaFree\FM27FootCaFree.log`. A healthy run looks like this:
+
+```text
+[2026-12-12T02:03:35Z] [INFO] FM27 Foot-Free CA v1.0.1 native hook starting...
+[2026-12-12T02:03:35Z] [INFO] Loaded foot_ca_free.cfg: mode=full scope=global
+[2026-12-12T02:04:18Z] [INFO] Installed FM27 27.2.0 Foot-Free CA v1.0.1 hooks on game_plugin.dll @ 0x7ff8c5650000: 0x17B2410 + 0x17BC2D0 (mode=full, scope=global)
+[2026-12-12T02:05:14Z] [INFO] Active [0x17BC2D0]: alloc_hits=1 mode=full scope=global pos=0 ca=28 real_feet=(50,100) virt_feet=(5,100)
+[2026-12-12T02:05:46Z] [INFO] Active [0x17B2410]: rca_hits=1 mode=full scope=global last_rca=77
+```
+
+| What you see | What it means & what to do |
+|---|---|
+| `Installed ... hooks` + `Active [0x17BC2D0]` / `Active [0x17B2410]` | Plugin is active and running normally. |
+| `mode=off` or `mode=observe` | Check `foot_ca_free.cfg` and set `mode full` or `mode mild` (takes effect within ~1 second). |
+| `Startup aborted due to config error` | Syntax error in `foot_ca_free.cfg` — copy a clean template from `presets\` and restart FM27. |
+| `unsupported game_plugin.dll build` or `prologue mismatch` | FM27 updated and shifted native code; hooks stayed safely disabled to prevent a crash. Check Releases for an updated build. |
+| No `FM27FootCaFree.log` created at all | BepInEx 6 (IL2CPP x64) did not load the plugin — check `<FM27_GAME_DIR>\BepInEx\LogOutput.log`. |
 
 ---
 
-## 自行建置
+## Safety & mod compatibility
+
+- **Zero harm to one-footed stars, best positions, transfer values, or severe injuries**: `F2-CliffSafe` preserves vanilla one-footed discounts while fixing the `< 20` strong-foot double-weighting cliff. A Win64 SEH-annotated caller return-address filter passes untouched vanilla real-foot RCA to 5 exact return RVAs: annual `best_pos` recalculation (`0x37C61D7`), position-retraining recommendations (`0x17711F2`), and all three paired severe-injury permanent CA-loss sites (`0x2F93AF5`, `0x2F93B4E`, `0x2F95435`).
+- **Zero foot drift**: The allocator hook (`0x17BC2D0`) pre-resolves `best_pos` (`+0x270`) on real feet, locks native foot adjustments (`param_3 = 1`, `step/20 == 0`), guards temporary foot modifiers at `player + 0x1B8`, runs on a stack shadow copy, and writes back **only** the 52 non-foot attribute slots (`15–38` and `41–68`) — never touching real left/right foot ratings (`39–40`) or positional familiarity (`0–14`).
+- **Save-file safe & cleanly removable**: Never modifies `.fm` save structure. Remove the plugin folder at any time and your save loads normally; extra attribute points settle back to vanilla equilibrium on the next monthly update.
+- **Coexists cleanly with other FM27 mods**:
+  - **[FM27 Engine Tuner](https://github.com/aa66609/fm27-engine-tuner)**: Never writes out-of-range attributes or reduces saved CA, so it never trips Engine Tuner's safety latch or star-tier thresholds.
+  - **Live editors (`fm27-studio`, etc.)**: Hooks `0x17B2410` + `0x17BC2D0` (strictly avoids `0x17B6040`), zero hook overlap.
+  - **UI skins (`Jonukas Skin Enhanced`, etc.)**: Zero plugin dependencies and zero hotkey conflicts.
+- **Strict version gate**: Only installs hooks when `game_plugin.dll` matches PE `TimeDateStamp == 0x6B132166`, `SizeOfImage == 0x17FCC000`, and both exact 19-byte function prologues. If a future game patch moves things around, hooks stay safely disabled instead of crashing.
+
+---
+
+## Repository structure
+
+```text
+fm27-foot-ca-free/
+├── Cargo.toml                         # 2-member Rust workspace
+├── LICENSE                            # MIT License + trademark disclaimer
+├── README.md                          # English README (default)
+├── docs/
+│   ├── README.zh-TW.md                # Traditional Chinese
+│   ├── README.zh-CN.md                # Simplified Chinese
+│   ├── README.ko.md                   # Korean
+│   └── README.ja.md                   # Japanese
+├── crates/
+│   ├── core/                          # fm27-foot-ca-core: config parser & F2-CliffSafe math
+│   └── native-hook/                   # fm27-foot-ca-hook (cdylib -> fm27_foot_ca_hook.dll)
+├── plugin/                            # .NET 6 C# BepInEx 6 (IL2CPP) loader (-> FM27FootCaFree.dll)
+├── presets/                           # Built-in full / mild / observe config templates
+├── assets/docs/                       # Documentation banners & FMScout cover art
+├── scripts/build-release.ps1          # Release builder, 3-ZIP packager & SHA-256 generator
+└── .github/workflows/release.yml      # GitHub Actions CI & release workflow
+```
+
+## Building from source
+
+Requires Windows x64 with Rust 1.88+ (`x86_64-pc-windows-msvc`, Edition 2024) and either `.NET 6+ SDK` or Visual Studio Roslyn `csc.exe` + FM27 BepInEx 6 references:
 
 ```powershell
+cargo test --workspace
 powershell -ExecutionPolicy Bypass -File .\scripts\build-release.ps1
 ```
+
+Outputs are written to `dist/`:
+- `dist/FM27FootCaFree-v1.0.1-full-1of20-win64.zip`
+- `dist/FM27FootCaFree-v1.0.1-mild-10of20-win64.zip`
+- `dist/FM27FootCaFree-v1.0.1-all-in-one-win64.zip`
+- `dist/SHA256SUMS.txt`
+
+## License & disclaimer
+
+MIT License ([LICENSE](LICENSE)), `Copyright (c) 2026 FM27 Foot-Free CA Contributors`.
+
+> This is an independent, unofficial fan project and is not affiliated with, endorsed by, sponsored by, or approved by Sports Interactive Limited or SEGA. *Football Manager* is a trademark of Sports Interactive Limited / SEGA. This repository contains original source code only and includes no proprietary game binaries, game code, or game data.

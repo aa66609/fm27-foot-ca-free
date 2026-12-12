@@ -1,9 +1,10 @@
 ﻿<#
 .SYNOPSIS
     Builds FM27 Foot-Free CA (Rust x64 native hook + BepInEx 6 .NET 6 loader),
-    verifies PE headers & privacy hygiene, and packages BOTH ready-to-install ZIP releases:
+    verifies PE headers & privacy hygiene, and packages ready-to-install ZIP releases:
       - dist/FM27FootCaFree-v<Version>-full-1of20-win64.zip   (default: mode full  [1/20])
       - dist/FM27FootCaFree-v<Version>-mild-10of20-win64.zip  (default: mode mild [10/20])
+      - dist/FM27FootCaFree-v<Version>-all-in-one-win64.zip   (dual-variant bundle for FMScout / single-download mirrors)
       - dist/SHA256SUMS.txt
 #>
 [CmdletBinding()]
@@ -14,6 +15,8 @@ param(
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
+
+$Version = $Version.Trim().TrimStart('v', 'V')
 
 $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 $DistDir = Join-Path $RepoRoot "dist"
@@ -183,39 +186,30 @@ if ($csc -and $gameDir) {
 Assert-PeBinary -Path $PluginDll -Label "FM27FootCaFree.dll"
 Assert-NoPrivatePathLeak -Path $PluginDll -Label "FM27FootCaFree.dll"
 
-# 3. Package BOTH ready-to-unzip variants (Full 1/20 & Mild 10/20)
+# 3. Package BOTH ready-to-unzip variants (Full 1/20 & Mild 10/20) PLUS dual-variant All-in-One bundle
 New-Item -ItemType Directory -Force -Path $DistDir | Out-Null
 if (Test-Path -LiteralPath $StageRoot) { Remove-Item -Recurse -Force $StageRoot }
 
 $variants = @(
-    @{ Name = "full-1of20"; Preset = (Join-Path $RepoRoot "presets\foot_ca_free.full.cfg") },
-    @{ Name = "mild-10of20"; Preset = (Join-Path $RepoRoot "presets\foot_ca_free.mild.cfg") }
+    @{ Name = "full-1of20";  BundleDir = "1_Full_1of20";  Preset = (Join-Path $RepoRoot "presets\foot_ca_free.full.cfg") },
+    @{ Name = "mild-10of20"; BundleDir = "2_Mild_10of20"; Preset = (Join-Path $RepoRoot "presets\foot_ca_free.mild.cfg") }
 )
 
-$zipPaths = @()
-Add-Type -AssemblyName System.IO.Compression
-Add-Type -AssemblyName System.IO.Compression.FileSystem
-foreach ($v in $variants) {
-    $vStage = Join-Path $StageRoot $v.Name
-    $modDir = Join-Path $vStage "BepInEx\plugins\FM27FootCaFree"
-    $presetsDir = Join-Path $modDir "presets"
-    New-Item -ItemType Directory -Force -Path $presetsDir | Out-Null
+$ReadmeEn = Join-Path $RepoRoot "README.md"
+$ReadmeZhCn = Join-Path $RepoRoot "docs\README.zh-CN.md"
+$LicenseFile = Join-Path $RepoRoot "LICENSE"
 
-    Copy-Item -LiteralPath $PluginDll -Destination (Join-Path $modDir "FM27FootCaFree.dll")
-    Copy-Item -LiteralPath $HookDll -Destination (Join-Path $modDir "fm27_foot_ca_hook.dll")
-    Copy-Item -LiteralPath $v.Preset -Destination (Join-Path $modDir "foot_ca_free.cfg")
-    Copy-Item -LiteralPath (Join-Path $RepoRoot "presets\foot_ca_free.full.cfg") -Destination (Join-Path $presetsDir "foot_ca_free.full.cfg")
-    Copy-Item -LiteralPath (Join-Path $RepoRoot "presets\foot_ca_free.mild.cfg") -Destination (Join-Path $presetsDir "foot_ca_free.mild.cfg")
-    Copy-Item -LiteralPath (Join-Path $RepoRoot "presets\foot_ca_free.observe.cfg") -Destination (Join-Path $presetsDir "foot_ca_free.observe.cfg")
-    Copy-Item -LiteralPath (Join-Path $RepoRoot "README.md") -Destination (Join-Path $modDir "README.md")
-
-    $zipPath = Join-Path $DistDir "FM27FootCaFree-v$Version-$($v.Name)-win64.zip"
-    if (Test-Path -LiteralPath $zipPath) { Remove-Item -Force $zipPath }
+function New-PosixZipFromDir {
+    param(
+        [Parameter(Mandatory = $true)][string]$SourceDir,
+        [Parameter(Mandatory = $true)][string]$ZipPath
+    )
+    if (Test-Path -LiteralPath $ZipPath) { Remove-Item -Force $ZipPath }
     # Build ZIP with explicit forward-slash entry names (PKWARE APPNOTE §4.4.17.1; PowerShell 5.1 CreateFromDirectory emits backslashes).
-    $zipArchive = [System.IO.Compression.ZipFile]::Open($zipPath, [System.IO.Compression.ZipArchiveMode]::Create)
+    $zipArchive = [System.IO.Compression.ZipFile]::Open($ZipPath, [System.IO.Compression.ZipArchiveMode]::Create)
     try {
-        $stagePrefix = ((Resolve-Path -LiteralPath $vStage).Path.TrimEnd('\', '/') + '\')
-        $stageFiles = Get-ChildItem -LiteralPath $vStage -Recurse -File | Sort-Object -Property FullName
+        $stagePrefix = ((Resolve-Path -LiteralPath $SourceDir).Path.TrimEnd('\', '/') + '\')
+        $stageFiles = Get-ChildItem -LiteralPath $SourceDir -Recurse -File | Sort-Object -Property FullName
         foreach ($sf in $stageFiles) {
             $relPosix = $sf.FullName.Substring($stagePrefix.Length).Replace('\', '/')
             [void][System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile(
@@ -228,10 +222,67 @@ foreach ($v in $variants) {
     } finally {
         $zipArchive.Dispose()
     }
+}
+
+function Populate-ModDir {
+    param(
+        [Parameter(Mandatory = $true)][string]$ModDir,
+        [Parameter(Mandatory = $true)][string]$PresetPath
+    )
+    $presetsDir = Join-Path $ModDir "presets"
+    New-Item -ItemType Directory -Force -Path $presetsDir | Out-Null
+
+    Copy-Item -LiteralPath $PluginDll -Destination (Join-Path $ModDir "FM27FootCaFree.dll")
+    Copy-Item -LiteralPath $HookDll -Destination (Join-Path $ModDir "fm27_foot_ca_hook.dll")
+    Copy-Item -LiteralPath $PresetPath -Destination (Join-Path $ModDir "foot_ca_free.cfg")
+    Copy-Item -LiteralPath (Join-Path $RepoRoot "presets\foot_ca_free.full.cfg") -Destination (Join-Path $presetsDir "foot_ca_free.full.cfg")
+    Copy-Item -LiteralPath (Join-Path $RepoRoot "presets\foot_ca_free.mild.cfg") -Destination (Join-Path $presetsDir "foot_ca_free.mild.cfg")
+    Copy-Item -LiteralPath (Join-Path $RepoRoot "presets\foot_ca_free.observe.cfg") -Destination (Join-Path $presetsDir "foot_ca_free.observe.cfg")
+    if (Test-Path -LiteralPath $ReadmeEn -PathType Leaf) {
+        Copy-Item -LiteralPath $ReadmeEn -Destination (Join-Path $ModDir "README.md")
+    }
+    if (Test-Path -LiteralPath $ReadmeZhCn -PathType Leaf) {
+        Copy-Item -LiteralPath $ReadmeZhCn -Destination (Join-Path $ModDir "README.zh-CN.md")
+    }
+    if (Test-Path -LiteralPath $LicenseFile -PathType Leaf) {
+        Copy-Item -LiteralPath $LicenseFile -Destination (Join-Path $ModDir "LICENSE")
+    }
+}
+
+$zipPaths = @()
+Add-Type -AssemblyName System.IO.Compression
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+foreach ($v in $variants) {
+    $vStage = Join-Path $StageRoot $v.Name
+    $modDir = Join-Path $vStage "BepInEx\plugins\FM27FootCaFree"
+    Populate-ModDir -ModDir $modDir -PresetPath $v.Preset
+
+    $zipPath = Join-Path $DistDir "FM27FootCaFree-v$Version-$($v.Name)-win64.zip"
+    New-PosixZipFromDir -SourceDir $vStage -ZipPath $zipPath
     $zipPaths += $zipPath
 }
 
-# 4. Write LF-normalized SHA256SUMS.txt covering only artifacts present in dist/ (passes GNU sha256sum -c AND Perl shasum -a 256 -c)
+# Build combined All-in-One ZIP containing both variants (1_Full_1of20 + 2_Mild_10of20)
+$bundleStage = Join-Path $StageRoot "all-in-one"
+New-Item -ItemType Directory -Force -Path $bundleStage | Out-Null
+foreach ($v in $variants) {
+    $modDir = Join-Path $bundleStage "$($v.BundleDir)\BepInEx\plugins\FM27FootCaFree"
+    Populate-ModDir -ModDir $modDir -PresetPath $v.Preset
+}
+if (Test-Path -LiteralPath $ReadmeEn -PathType Leaf) {
+    Copy-Item -LiteralPath $ReadmeEn -Destination (Join-Path $bundleStage "README.md")
+}
+if (Test-Path -LiteralPath $ReadmeZhCn -PathType Leaf) {
+    Copy-Item -LiteralPath $ReadmeZhCn -Destination (Join-Path $bundleStage "README.zh-CN.md")
+}
+if (Test-Path -LiteralPath $LicenseFile -PathType Leaf) {
+    Copy-Item -LiteralPath $LicenseFile -Destination (Join-Path $bundleStage "LICENSE")
+}
+$bundleZipPath = Join-Path $DistDir "FM27FootCaFree-v$Version-all-in-one-win64.zip"
+New-PosixZipFromDir -SourceDir $bundleStage -ZipPath $bundleZipPath
+$zipPaths += $bundleZipPath
+
+# 4. Write LF-normalized SHA256SUMS.txt covering all 3 artifacts in dist/ (passes GNU sha256sum -c AND Perl shasum -a 256 -c)
 $sumLines = @()
 foreach ($f in $zipPaths) {
     $hash = (Get-FileHash -LiteralPath $f -Algorithm SHA256).Hash.ToLowerInvariant()
