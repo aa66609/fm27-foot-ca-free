@@ -19,6 +19,9 @@ pub const ATTR_LEFT_FOOT_IDX: usize = ATTR_IDX_LEFT_FOOT;
 pub const ATTR_RIGHT_FOOT_IDX: usize = ATTR_IDX_RIGHT_FOOT;
 /// Total attributes + positions in `BASE_PLAYING_DATA + 0x08`.
 pub const ATTR_BLOCK_LEN: usize = 69;
+/// Exact live byte span `[0x00..0x4D]` (`77` bytes: 8-byte header + 69-byte attribute block)
+/// copied from caller `BASE_PLAYING_DATA`, excluding the 3-byte `[0x4D..0x50]` tail padding (`F-08`).
+pub const BPD_LIVE_READ_LEN: usize = BPD_ATTRS_OFFSET + ATTR_BLOCK_LEN; // 0x4D
 
 /// Start byte offset inside `BPD` of the low non-foot attribute slice (`[0x17..0x2F]`, attrs `15..39`).
 pub const NON_FOOT_ATTR_LOW_START: usize = BPD_ATTRS_OFFSET + POS_SLOT_COUNT; // 0x17
@@ -484,6 +487,7 @@ mod tests {
 
     #[test]
     fn copy_non_foot_attributes_never_mutates_positions_or_feet() {
+        assert_eq!(BPD_LIVE_READ_LEN, 0x4D);
         assert_eq!(NON_FOOT_ATTR_LOW_START, 0x17);
         assert_eq!(NON_FOOT_ATTR_LOW_LEN, 0x18);
         assert_eq!(NON_FOOT_ATTR_HIGH_START, 0x31);

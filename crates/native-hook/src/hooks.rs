@@ -7,9 +7,9 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use fm27_foot_ca_core::math::{
-    ATTR_IDX_LEFT_FOOT, ATTR_IDX_RIGHT_FOOT, BPD_ATTRS_OFFSET, BPD_SIZE, NON_FOOT_ATTR_HIGH_LEN,
-    NON_FOOT_ATTR_HIGH_START, NON_FOOT_ATTR_LOW_LEN, NON_FOOT_ATTR_LOW_START, POS_SLOT_COUNT,
-    compute_dvar90, select_allocator_feet,
+    ATTR_IDX_LEFT_FOOT, ATTR_IDX_RIGHT_FOOT, BPD_ATTRS_OFFSET, BPD_LIVE_READ_LEN, BPD_SIZE,
+    NON_FOOT_ATTR_HIGH_LEN, NON_FOOT_ATTR_HIGH_START, NON_FOOT_ATTR_LOW_LEN,
+    NON_FOOT_ATTR_LOW_START, POS_SLOT_COUNT, compute_dvar90, select_allocator_feet,
 };
 use fm27_foot_ca_core::policy::{
     choose_dual_shadow_candidate, eval_cliff_safe_rca_policy, is_cached_best_pos_valid,
@@ -26,7 +26,9 @@ use crate::scope;
 use crate::temp_mod_guard::TempModFootGuard;
 #[cfg(all(windows, target_arch = "x86_64"))]
 use crate::trampoline::PreparedTrampoline;
-use crate::win32::{self, MIN_VALID_USER_ADDR};
+#[cfg(all(windows, target_arch = "x86_64"))]
+use crate::win32;
+use crate::win32::MIN_VALID_USER_ADDR;
 
 const ACTUAL_PLAYER_STORED_CA_OFFSET: usize = 0x264;
 const ACTUAL_PLAYER_BEST_POS_OFFSET: usize = 0x270;
@@ -233,6 +235,15 @@ fn eval_cliff_safe_rca(
     })
 }
 
+/// Copies ONLY `[0x00..0x4D]` (`BPD_LIVE_READ_LEN = 77` B) from caller `BASE_PLAYING_DATA` into
+/// a zero-initialized `0x50` B stack shadow, never reading `[0x4D..0x50]` struct tail padding (`F-08`).
+#[inline]
+unsafe fn copy_live_bpd_to_shadow(src: *const u8) -> [u8; BPD_SIZE] {
+    let mut live_bpd = [0u8; BPD_SIZE];
+    unsafe { std::ptr::copy_nonoverlapping(src, live_bpd.as_mut_ptr(), BPD_LIVE_READ_LEN) };
+    live_bpd
+}
+
 /// Resolves & caches `best_pos (+0x270)` on untouched real feet via vanilla `orig_rca` (`B3`).
 fn resolve_best_pos_with_solver(
     orig_rca: RcaSolverFn,
@@ -246,12 +257,8 @@ fn resolve_best_pos_with_solver(
     let best_pos_addr = p_addr.checked_add(ACTUAL_PLAYER_BEST_POS_OFFSET)?;
     let attrs_addr = p_addr.checked_add(ACTUAL_PLAYER_ATTRS_OFFSET)?;
     let bpd_addr = p_addr.checked_add(scope::ACTUAL_PLAYER_BPD_OFFSET)?;
-    if !win32::is_range_writable(best_pos_addr, 1)
-        || !win32::is_range_readable(attrs_addr, POS_SLOT_COUNT)
-        || !win32::is_range_readable(bpd_addr, BPD_SIZE)
-    {
-        return None;
-    }
+    attrs_addr.checked_add(POS_SLOT_COUNT)?;
+    bpd_addr.checked_add(BPD_LIVE_READ_LEN)?;
 
     let mut positions = [0i8; POS_SLOT_COUNT];
     unsafe {
@@ -266,10 +273,7 @@ fn resolve_best_pos_with_solver(
         return Some(cached);
     }
 
-    let mut live_bpd = [0u8; BPD_SIZE];
-    unsafe {
-        std::ptr::copy_nonoverlapping(bpd_addr as *const u8, live_bpd.as_mut_ptr(), BPD_SIZE)
-    };
+    let live_bpd = unsafe { copy_live_bpd_to_shadow(bpd_addr as *const u8) };
     let resolved = resolve_best_pos(&positions, |pos| {
         orig_rca(live_bpd.as_ptr(), stored_ca, pos, 0) as i16
     });
@@ -294,6 +298,7 @@ extern "C" fn detour_rca_solver_impl(
     if IN_RCA_DETOUR.with(Cell::get)
         || IN_ALLOC_DETOUR.with(Cell::get)
         || bpd_addr < MIN_VALID_USER_ADDR
+        || bpd_addr.checked_add(BPD_LIVE_READ_LEN).is_none()
         || should_passthrough_rca_caller(rt.profile, rt.module_base, caller_ret_addr)
     {
         return orig(param_1, param_2, param_3, param_4);
@@ -301,9 +306,6 @@ extern "C" fn detour_rca_solver_impl(
 
     let cfg = rt.config.current(None);
     if cfg.mode == FootCaMode::Off {
-        return orig(param_1, param_2, param_3, param_4);
-    }
-    if !win32::is_range_readable(bpd_addr, BPD_SIZE) {
         return orig(param_1, param_2, param_3, param_4);
     }
     if cfg.scope == FootCaScope::HumanClub
@@ -323,8 +325,7 @@ extern "C" fn detour_rca_solver_impl(
         return orig(param_1, param_2, param_3, param_4);
     };
 
-    let mut live_bpd = [0u8; BPD_SIZE];
-    unsafe { std::ptr::copy_nonoverlapping(param_1, live_bpd.as_mut_ptr(), BPD_SIZE) };
+    let live_bpd = unsafe { copy_live_bpd_to_shadow(param_1) };
 
     IN_RCA_DETOUR.with(|flag| {
         flag.set(true);
@@ -409,8 +410,7 @@ fn maybe_run_alt_shadow(
 }
 
 fn run_allocator_on_shadow(call: &AllocCall<'_>, cfg: FootCaConfig, hits: u64) {
-    let mut live_bpd = [0u8; BPD_SIZE];
-    unsafe { std::ptr::copy_nonoverlapping(call.param_1, live_bpd.as_mut_ptr(), BPD_SIZE) };
+    let live_bpd = unsafe { copy_live_bpd_to_shadow(call.param_1) };
     let positions: [i8; POS_SLOT_COUNT] =
         std::array::from_fn(|i| live_bpd[BPD_ATTRS_OFFSET + i] as i8);
     let (lf, rf) = (
@@ -483,6 +483,7 @@ extern "C" fn detour_alloc_wrapper(
     let (bpd_addr, player_addr) = (param_1 as usize, param_2 as usize);
     if IN_ALLOC_DETOUR.with(Cell::get)
         || bpd_addr < MIN_VALID_USER_ADDR
+        || bpd_addr.checked_add(BPD_LIVE_READ_LEN).is_none()
         || player_addr < MIN_VALID_USER_ADDR
     {
         orig_alloc(param_1, param_2, param_3, param_4, param_5);
@@ -494,23 +495,6 @@ extern "C" fn detour_alloc_wrapper(
         orig_alloc(param_1, param_2, param_3, param_4, param_5);
         return;
     }
-
-    let Some(ca_addr) = player_addr.checked_add(ACTUAL_PLAYER_STORED_CA_OFFSET) else {
-        orig_alloc(param_1, param_2, param_3, param_4, param_5);
-        return;
-    };
-    let Some(attrs_addr) = player_addr.checked_add(ACTUAL_PLAYER_ATTRS_OFFSET) else {
-        orig_alloc(param_1, param_2, param_3, param_4, param_5);
-        return;
-    };
-    if !win32::is_range_writable(bpd_addr, BPD_SIZE)
-        || !win32::is_range_readable(ca_addr, 2)
-        || !win32::is_range_readable(attrs_addr, POS_SLOT_COUNT)
-    {
-        orig_alloc(param_1, param_2, param_3, param_4, param_5);
-        return;
-    }
-
     if cfg.scope == FootCaScope::HumanClub
         && !scope::is_player_in_human_club(&rt.profile.scope, rt.module_base, player_addr)
     {
@@ -530,6 +514,10 @@ extern "C" fn detour_alloc_wrapper(
         return;
     };
 
+    let Some(ca_addr) = player_addr.checked_add(ACTUAL_PLAYER_STORED_CA_OFFSET) else {
+        orig_alloc(param_1, param_2, param_3, param_4, param_5);
+        return;
+    };
     let stored_ca = unsafe { std::ptr::read_unaligned(ca_addr as *const i16) };
     let Some(best_pos) = resolve_best_pos_with_solver(orig_rca_fn(rt), param_2, stored_ca) else {
         orig_alloc(param_1, param_2, param_3, param_4, param_5);
@@ -647,5 +635,42 @@ mod tests {
             resolve_best_pos_with_solver(mock_dc_st_vanilla_rca, usize::MAX as *mut u8, 140),
             None
         );
+    }
+
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[test]
+    fn copy_live_bpd_to_shadow_survives_page_noaccess_at_0x4d_tail_padding_f08() {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn VirtualProtect(
+                lp_address: *const std::ffi::c_void,
+                dw_size: usize,
+                fl_new_protect: u32,
+                lpfl_old_protect: *mut u32,
+            ) -> i32;
+        }
+        const PAGE_NOACCESS: u32 = 0x01;
+
+        let pages = win32::alloc_rw_page(8192).expect("alloc 2 pages");
+        let page2 = unsafe { pages.add(4096) };
+        let mut old = 0u32;
+        assert_ne!(
+            unsafe { VirtualProtect(page2 as *const _, 4096, PAGE_NOACCESS, &mut old) },
+            0
+        );
+
+        // Place BPD so [0x00..0x4D] is RW in page 1 and [0x4D..0x50] sits in PAGE_NOACCESS page 2!
+        let edge_bpd = unsafe { page2.sub(BPD_LIVE_READ_LEN) };
+        unsafe {
+            std::ptr::write_bytes(edge_bpd, 0x33, BPD_LIVE_READ_LEN);
+            *edge_bpd.add(BPD_ATTRS_OFFSET + ATTR_IDX_LEFT_FOOT) = 100;
+            *edge_bpd.add(BPD_ATTRS_OFFSET + ATTR_IDX_RIGHT_FOOT) = 80;
+        }
+        let shadow = unsafe { copy_live_bpd_to_shadow(edge_bpd) };
+        assert_eq!(shadow[BPD_ATTRS_OFFSET + ATTR_IDX_LEFT_FOOT], 100);
+        assert_eq!(shadow[BPD_ATTRS_OFFSET + ATTR_IDX_RIGHT_FOOT], 80);
+        assert_eq!(&shadow[BPD_LIVE_READ_LEN..BPD_SIZE], &[0, 0, 0]);
+
+        unsafe { win32::free_page(pages) };
     }
 }
