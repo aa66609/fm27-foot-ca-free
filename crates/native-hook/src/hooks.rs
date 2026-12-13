@@ -4,7 +4,7 @@
 
 use std::cell::Cell;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use fm27_foot_ca_core::math::{
     ATTR_IDX_LEFT_FOOT, ATTR_IDX_RIGHT_FOOT, BPD_ATTRS_OFFSET, BPD_SIZE, NON_FOOT_ATTR_HIGH_LEN,
@@ -55,7 +55,6 @@ struct HookRuntime {
 static RUNTIME: OnceLock<HookRuntime> = OnceLock::new();
 static RCA_HITS: AtomicU64 = AtomicU64::new(0);
 static ALLOC_HITS: AtomicU64 = AtomicU64::new(0);
-static LAST_MODE_CODE: AtomicU32 = AtomicU32::new(0);
 
 thread_local! {
     static IN_RCA_DETOUR: Cell<bool> = const { Cell::new(false) };
@@ -108,14 +107,11 @@ pub fn alloc_hits() -> u64 {
 
 #[inline]
 pub fn active_mode_code() -> u32 {
-    if RUNTIME
+    RUNTIME
         .get()
-        .is_some_and(|rt| rt.armed.load(Ordering::Acquire))
-    {
-        LAST_MODE_CODE.load(Ordering::Relaxed)
-    } else {
-        0
-    }
+        .filter(|rt| rt.armed.load(Ordering::Acquire))
+        .map(|rt| rt.config.active_abi_code())
+        .unwrap_or(0)
 }
 
 #[cfg(all(windows, target_arch = "x86_64"))]
@@ -181,7 +177,6 @@ pub fn install_hooks(module_base: usize, config: HotFootCaConfig) -> Result<(), 
     // Phase 2: Consume both PreparedTrampolines inside ONE fixed-point quiesced window (`B2`, `CE-2`).
     let _armed = unsafe { PreparedTrampoline::activate_all_quiesced([rca_tramp, alloc_tramp])? };
     let initial_cfg = rt.config.poll_now(None);
-    LAST_MODE_CODE.store(initial_cfg.mode.abi_code(), Ordering::Relaxed);
     rt.armed.store(true, Ordering::Release);
 
     logger::info(&format!(
@@ -291,7 +286,6 @@ extern "C" fn detour_rca_solver_impl(
     }
 
     let cfg = rt.config.current(None);
-    LAST_MODE_CODE.store(cfg.mode.abi_code(), Ordering::Relaxed);
     if cfg.mode == FootCaMode::Off {
         return orig(param_1, param_2, param_3, param_4);
     }
@@ -482,7 +476,6 @@ extern "C" fn detour_alloc_wrapper(
     }
 
     let cfg = rt.config.current(None);
-    LAST_MODE_CODE.store(cfg.mode.abi_code(), Ordering::Relaxed);
     if cfg.mode == FootCaMode::Off {
         orig_alloc(param_1, param_2, param_3, param_4, param_5);
         return;

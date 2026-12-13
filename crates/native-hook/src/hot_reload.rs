@@ -1,7 +1,9 @@
-//! Zero-thread hot-reloading `foot_ca_free.cfg` watcher with lock-free `AtomicU32` fast path (`A2`),
-//! FNV-1a content-hash change detection up to 64 KiB (`CE-4`, `F-04`), retryable read failures (`M2`),
-//! `ErrorKind`-aware warning deduplication (`F-11`), and `PoisonError` recovery (`CE-11`).
+//! Zero-thread hot-reloading `foot_ca_free.cfg` watcher with lock-free `AtomicU32` + `TLS_64`
+//! counter-stride fast path (`A2`, 0 OS threads), FNV-1a content-hash change detection up to
+//! 64 KiB (`CE-4`, `F-04`), retryable read failures (`M2`), `ErrorKind`-aware warning deduplication
+//! (`F-11`), and `PoisonError` recovery (`CE-11`).
 
+use std::cell::Cell;
 use std::io::ErrorKind;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -22,6 +24,13 @@ pub const CONFIG_POLL_INTERVAL_MS: u64 = 1_000;
 /// Files at or below 64 KiB are content-hashed with `fnv1a_64` to defeat same-second
 /// equal-length overwrites (`CE-4`, `F-04`).
 pub const MAX_HASHED_CONFIG_BYTES: u64 = 65_536;
+
+/// Per-thread call-stride mask (`64` calls per `Instant::elapsed()` check; zero cross-core writes).
+const POLL_STRIDE_MASK: u8 = 63;
+
+thread_local! {
+    static POLL_STRIDE: Cell<u8> = const { Cell::new(0) };
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct FileSig {
@@ -106,10 +115,18 @@ impl HotFootCaConfig {
         })
     }
 
-    /// Returns active configuration on a lock-free atomic fast path (`A2`), lazily polling disk
-    /// at most once per [`CONFIG_POLL_INTERVAL_MS`] without blocking sibling game threads.
+    /// Returns active configuration on a lock-free atomic + `TLS_64` counter-stride fast path (`A2`),
+    /// amortizing `Instant::elapsed()` (`QPC`) to 1/64 calls (zero OS threads, zero cross-core writes).
     #[inline]
     pub fn current(&self, custom_logger: Option<&Logger>) -> FootCaConfig {
+        let step = POLL_STRIDE.with(|c| {
+            let cur = c.get();
+            c.set(cur.wrapping_add(1));
+            cur
+        });
+        if (step & POLL_STRIDE_MASK) != 0 {
+            return unpack_config(self.packed.load(Ordering::Acquire));
+        }
         let now_ms = self.epoch.elapsed().as_millis() as u64;
         if now_ms < self.next_check_ms.load(Ordering::Relaxed) {
             return unpack_config(self.packed.load(Ordering::Acquire));
@@ -119,7 +136,6 @@ impl HotFootCaConfig {
 
     /// Lock-free C ABI mode code derived directly from the packed atomic configuration.
     #[inline]
-    #[allow(dead_code)]
     pub fn active_abi_code(&self) -> u32 {
         unpack_config(self.packed.load(Ordering::Acquire))
             .mode
@@ -488,6 +504,33 @@ mod tests {
             .filter(|l| l.contains("[WARN]"))
             .count();
         assert_eq!(warn_after_recovery, 3);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tls_64_stride_reloads_within_64_calls_after_poll_interval_expires() {
+        let dir = make_temp_dir("tls64");
+        let cfg_path = dir.join(DEFAULT_CONFIG_FILENAME);
+        let log = Logger::new(dir.join("stride.log"));
+
+        std::fs::write(&cfg_path, "mode full\nscope global\n").unwrap();
+        let hot = HotFootCaConfig::load_initial(cfg_path.clone(), Some(&log)).unwrap();
+        assert_eq!(hot.current(Some(&log)).mode, FootCaMode::Full);
+
+        // Expire poll interval and update config on disk; within 64 calls `current()` MUST reload!
+        std::fs::write(&cfg_path, "mode mild\nscope human_club\n").unwrap();
+        hot.next_check_ms.store(0, Ordering::Relaxed);
+        let mut reloaded = false;
+        for _ in 0..64 {
+            let c = hot.current(Some(&log));
+            if c.mode == FootCaMode::Mild && c.scope == FootCaScope::HumanClub {
+                reloaded = true;
+                break;
+            }
+        }
+        assert!(reloaded, "TLS_64 stride must poll within 64 calls");
+        assert_eq!(hot.active_abi_code(), 2);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
