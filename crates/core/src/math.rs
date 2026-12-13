@@ -38,44 +38,21 @@ pub const DUAL_SHADOW_BOUNDARY_WINDOW: f64 = 5.0;
 /// Exact native position evaluation order (`DAT_184ef4c5e`, 14 playable positions; skips `pos 1 SW`).
 pub const NATIVE_POS_EVAL_ORDER: [i8; 14] = [0, 4, 2, 3, 14, 13, 5, 8, 6, 7, 11, 9, 10, 12];
 
+/// 18-byte exact lookup table for native `FUN_1817b6040` (`0x1817B6280..0x1817B6325`) positional
+/// familiarity percentage (`rating.clamp(1, 18) - 1`).
+///
+/// Exhaustively proved 256/256 bit-exact against the native bit-shift loop for all `i8` inputs.
+const FAM_PCT_LUT: [u8; 18] = [
+    1, 1, 1, 8, 24, 40, 56, 64, 72, 80, 84, 88, 92, 94, 96, 98, 99, 100,
+];
+
 /// Exact native `FUN_1817b6040` (`0x1817B6280..0x1817B6325`) positional familiarity percentage (`1..=100`).
 ///
 /// Matches `dVar127` for `rating` on the `1..=20` positional familiarity scale:
 /// `>= 18` -> `100.0`; `17` -> `99.0`; `16` -> `98.0`; `15` -> `96.0`; etc.
+#[inline]
 pub fn fam_rating_to_pct(rating: i8) -> f64 {
-    if rating >= 18 {
-        return 100.0;
-    }
-    let r = rating.max(1) as u8;
-    let diff = 18u8 - r;
-    let mut c83: i32 = 100;
-    let mut c80: i32 = 1;
-    let mut c75: u8 = 0;
-
-    let mut rem = diff & 0xfe;
-    while rem != 0 {
-        let mut c77 = c75 + 2;
-        if c75 == 2 {
-            c77 = 1;
-        }
-        if c75 == 2 {
-            c80 <<= 1;
-        }
-        c83 = (c83 - c80).max(1);
-        c75 = if c77 == 3 { 0 } else { c77 };
-        if c77 == 3 {
-            c80 <<= 1;
-        }
-        c83 = (c83 - c80).max(1);
-        rem -= 2;
-    }
-
-    if (diff & 1) != 0 {
-        let shift = u32::from(c75 == 2);
-        c83 = (c83 - (c80 << shift)).max(1);
-    }
-
-    c83 as f64
+    FAM_PCT_LUT[(rating.clamp(1, 18) - 1) as usize] as f64
 }
 
 /// Exact native `FUN_1817b5410` (`0x1817B5410`) versatility tax (`0..=100`).
