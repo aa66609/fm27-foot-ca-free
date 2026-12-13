@@ -97,8 +97,6 @@ After launching FM27 and advancing a day or opening a player profile, check `<FM
 ```
 
 > **Xbox PC Game Pass note**: On XGP, the install line prints `FM27 27.2.0 (Xbox Game Pass)` with `0x165a1a0 + 0x1664e90` (and `Active [0x1664e90]` / `Active [0x165a1a0]`). First-time launches on XGP (e.g., Xbox Live / Gaming Services sign-in or cold boot) can take longer before `game_plugin.dll` finishes loading; the hook worker waits up to **600s** (logging an informational notice after 60s) before timing out.
->
-> **In-Game Editor (IGE) vs. External Editors (FMRTE)**: Only FM27's built-in In-Game Editor reads the hooked RCA (`scope global`), showing lowered RCA before attributes rebalance and `RCA ≈ CA` afterward. External editors like **FMRTE** compute Recommended CA externally using their own vanilla formula — so once a two-footed player receives boosted attributes (with CA and real feet unchanged), FMRTE will display **Recommended CA noticeably higher than CA** (e.g., `+20–35 CA`), which confirms the extra free attribute points are active!
 
 | What you see | What it means & what to do |
 |---|---|
@@ -107,6 +105,23 @@ After launching FM27 and advancing a day or opening a player profile, check `<FM
 | `Startup aborted due to config error` | Syntax error in `foot_ca_free.cfg` — copy a clean template from `presets\` and restart FM27. |
 | `unsupported game_plugin.dll build` or `prologue mismatch` | FM27 updated and shifted native code; hooks stayed safely disabled to prevent a crash. Check Releases for an updated build. |
 | No `FM27FootCaFree.log` created at all | BepInEx 6 (IL2CPP x64) did not load the plugin — check `<FM27_GAME_DIR>\BepInEx\LogOutput.log`. |
+
+---
+
+## Important: Why FMRTE / external editors show higher Recommended CA (not a bug!)
+
+> [!IMPORTANT]
+> **If you check players in an external editor such as FMRTE, seeing `Recommended CA` jump *above* `CA` (e.g. `+20–35 CA`) is NOT a bug — it is direct proof that Foot-Free CA is working!**
+
+External editors like **FMRTE** read raw attributes and real foot ratings from memory and compute `Recommended CA` with **their own built-in vanilla formula** — they do **not** call FM27's hooked native RCA solver (`0x17B2410` / `0x165A1A0`). Only FM27's built-in **In-Game Editor (IGE)** (with `scope global`) reads the hooked in-game RCA:
+
+| Inspection Tool | Before a player's monthly rebalance (Day 1) | After attributes rebalance (Foot-Free CA active!) |
+|---|---|---|
+| **Built-in In-Game Editor (IGE, `scope global`)**<br>*(uses hooked in-game RCA)* | **Recommended CA `<` CA** *(shows freed weak-foot budget waiting to grow)* | **Recommended CA `≈` CA** *(freed budget has turned into attributes)* |
+| **External Editors (FMRTE, etc.)**<br>*(uses external vanilla formula, unhooked)* | **Recommended CA `≈` CA** *(attributes have not rebalanced yet)* | **Recommended CA `>` CA by `+20–35` (expected — NOT a bug!)** |
+
+- **Concrete example (`mode full`)**: Take an `18/20` two-footed attacking midfielder at `CA 165`. Once the allocator hook runs, the plugin frees roughly `+28 CA` of attribute budget while keeping saved `CA = 165` and real feet `18/20` untouched — so his actual technical/mental/physical attributes grow to match a vanilla `~193 CA` player. When FMRTE evaluates those newly boosted attributes *and* adds the vanilla `18/20` weak-foot tax back on top, FMRTE displays **`Recommended CA ≈ 193`** (`+28` higher than `CA 165`). Switching to `mode off` on a fresh load restores vanilla attributes (`Recommended CA ≈ 165`).
+- **Why only some two-footed players jump on Day 1**: On a newly created save, only players initialized/rebalanced during database setup pass through the allocator immediately; other already-balanced two-footed players still show `Recommended CA ≈ CA` in FMRTE until you advance **~1 in-game month (1–28 days)** so each player hits their monthly attribute update day.
 
 ---
 
