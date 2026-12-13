@@ -128,6 +128,20 @@ fn resolve_verified_profile(
             format_supported_builds()
         ));
     };
+    let ptr_sz = std::mem::size_of::<usize>();
+    let bss_end = profile
+        .scope
+        .current_human_person
+        .checked_add(ptr_sz)
+        .ok_or("current_human_person RVA overflow")?;
+    let bss_addr = module_base
+        .checked_add(profile.scope.current_human_person)
+        .ok_or("current_human_person address overflow")?;
+    if bss_end > pe.size_of_image as usize || !win32::is_range_readable(bss_addr, ptr_sz) {
+        return Err(format!(
+            "current_human_person BSS slot {bss_addr:#x} is out of bounds or unreadable"
+        ));
+    }
     let rca_addr = module_base
         .checked_add(profile.rva_rca_solver)
         .ok_or("RCA solver address overflow")?;

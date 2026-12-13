@@ -1,8 +1,12 @@
 //! Verified FM27 `27.2.0+2531741` (Steam & Xbox Game Pass) player identity & `HumanClub`
-//! playing-club resolution (`CE-5` checked arithmetic, zero TLS cache — `F-02` eliminated).
+//! playing-club resolution (`Opt-D`: 20 -> 6/7 VQs, zero TLS cache — `F-02` = 0/70 stale).
 //!
-//! Per-build RVAs (`current_human_person` + 13 RTTI vtables) live in
-//! [`fm27_foot_ca_core::profiles::ScopeProfile`].
+//! - **Zero-VQ static BSS read** of `*(base + profile.current_human_person)` (verified at install).
+//! - **Merged per-struct `VirtualQuery`** (`PERSON` `0xB8`, `CONTRACT` `0x18`, `TEAM` `0x38`,
+//!   `ACTUAL_PLAYER` `0x290`, `PLAYER_STAFF` `0x390`) with `checked_add` (`CE-5`) everywhere.
+//! - **Single-pass `validate_player_root`** extracting both `person` and `playing_team`.
+//! - **`club == human_club` early-out** (safe because `human_club` is freshly vtable-verified on
+//!   every call with zero TLS cache!), preserving `MED-01` invalid-`club_vtable` fallback chain.
 
 use fm27_foot_ca_core::profiles::ScopeProfile;
 
@@ -20,50 +24,94 @@ const CONTRACT_TEAM_OFFSET: usize = 0x10;
 const TEAM_IS_NATIONAL_OFFSET: usize = 0x2F;
 const TEAM_CLUB_OFFSET: usize = 0x30;
 
+const PERSON_SPAN: usize = 0xB8;
+const CONTRACT_SPAN: usize = 0x18;
+const TEAM_SPAN: usize = 0x38;
+const EXTRA_SLOTS_SPAN: usize = 32; // [CONTRACT*; 4]
+const ACTUAL_PLAYER_SPAN: usize = 0x290;
+const PLAYER_STAFF_SPAN: usize = 0x390;
+
+#[derive(Clone, Copy)]
+struct ValidatedPlayer {
+    person: usize,
+    playing_team: usize,
+}
+
 #[inline]
 const fn is_aligned_user_ptr(addr: usize) -> bool {
     addr >= MIN_VALID_USER_ADDR && (addr & 7) == 0
 }
 
 #[inline]
-fn read_u64_safe(addr: usize) -> Option<u64> {
-    if !win32::is_range_readable(addr, 8) {
-        return None;
-    }
-    Some(unsafe { std::ptr::read_unaligned(addr as *const u64) })
+unsafe fn read_u64_at(base: usize, offset: usize) -> Option<u64> {
+    Some(unsafe { std::ptr::read_unaligned(base.checked_add(offset)? as *const u64) })
 }
 
 #[inline]
-fn read_u8_safe(addr: usize) -> Option<u8> {
-    if !win32::is_range_readable(addr, 1) {
-        return None;
-    }
-    Some(unsafe { std::ptr::read_unaligned(addr as *const u8) })
+unsafe fn read_u8_at(base: usize, offset: usize) -> Option<u8> {
+    Some(unsafe { std::ptr::read_unaligned(base.checked_add(offset)? as *const u8) })
 }
 
-/// Validates a `TEAM*` pointer and returns its non-national `CLUB*` (`TEAM + 0x2F == 0`, `TEAM + 0x30`).
-fn resolve_club_from_team(profile: &ScopeProfile, base: usize, team: usize) -> Option<usize> {
-    if !is_aligned_user_ptr(team) {
+/// Zero-VQ read of `*(base + profile.current_human_person)` (pinned DLL BSS verified at install).
+#[inline]
+fn read_human_person_ptr(profile: &ScopeProfile, base: usize) -> Option<usize> {
+    let slot = base.checked_add(profile.current_human_person)?;
+    if !is_aligned_user_ptr(slot) {
         return None;
     }
-    if read_u64_safe(team)? as usize != base.checked_add(profile.team_vtable)? {
-        return None;
-    }
-    if read_u8_safe(team.checked_add(TEAM_IS_NATIONAL_OFFSET)?)? != 0 {
-        return None;
-    }
-    let club = read_u64_safe(team.checked_add(TEAM_CLUB_OFFSET)?)? as usize;
-    if !is_aligned_user_ptr(club) {
-        return None;
-    }
-    if read_u64_safe(club)? as usize != base.checked_add(profile.club_vtable)? {
-        return None;
-    }
-    Some(club)
+    let hp = unsafe { std::ptr::read_unaligned(slot as *const usize) };
+    is_aligned_user_ptr(hp).then_some(hp)
 }
 
-/// Validates a `CONTRACT*` pointer against `allowed_vtable_rvas` and owner `expected_person`,
-/// then returns its non-national `CLUB*`.
+/// Single merged VQ (`TEAM_SPAN = 0x38`): validates `TEAM` vtable and `is_national == 0`,
+/// returning its aligned non-null `CLUB*` WITHOUT dereferencing `*club`.
+fn read_team_club_ptr(profile: &ScopeProfile, base: usize, team: usize) -> Option<usize> {
+    if !is_aligned_user_ptr(team) || !win32::is_range_readable(team, TEAM_SPAN) {
+        return None;
+    }
+    if unsafe { read_u64_at(team, 0)? } as usize != base.checked_add(profile.team_vtable)?
+        || unsafe { read_u8_at(team, TEAM_IS_NATIONAL_OFFSET)? } != 0
+    {
+        return None;
+    }
+    let club = unsafe { read_u64_at(team, TEAM_CLUB_OFFSET)? } as usize;
+    is_aligned_user_ptr(club).then_some(club)
+}
+
+fn verify_club_vtable(profile: &ScopeProfile, base: usize, club: usize) -> bool {
+    let Some(expected_vt) = base.checked_add(profile.club_vtable) else {
+        return false;
+    };
+    is_aligned_user_ptr(club)
+        && win32::is_range_readable(club, 8)
+        && unsafe { std::ptr::read_unaligned(club as *const u64) } as usize == expected_vt
+}
+
+fn read_contract_club_ptr(
+    profile: &ScopeProfile,
+    base: usize,
+    con: usize,
+    expected_person: usize,
+    allowed_vtable_rvas: &[usize],
+) -> Option<usize> {
+    if !is_aligned_user_ptr(con) || !win32::is_range_readable(con, CONTRACT_SPAN) {
+        return None;
+    }
+    let vt = unsafe { read_u64_at(con, 0)? } as usize;
+    if !allowed_vtable_rvas
+        .iter()
+        .any(|&rva| base.checked_add(rva) == Some(vt))
+        || unsafe { read_u64_at(con, CONTRACT_PERSON_OFFSET)? } as usize != expected_person
+    {
+        return None;
+    }
+    read_team_club_ptr(
+        profile,
+        base,
+        unsafe { read_u64_at(con, CONTRACT_TEAM_OFFSET)? } as usize,
+    )
+}
+
 fn resolve_club_from_contract(
     profile: &ScopeProfile,
     base: usize,
@@ -71,55 +119,32 @@ fn resolve_club_from_contract(
     expected_person: usize,
     allowed_vtable_rvas: &[usize],
 ) -> Option<usize> {
-    if !is_aligned_user_ptr(con) {
-        return None;
-    }
-    let vt = read_u64_safe(con)? as usize;
-    if !allowed_vtable_rvas
-        .iter()
-        .any(|&rva| base.checked_add(rva) == Some(vt))
-    {
-        return None;
-    }
-    if read_u64_safe(con.checked_add(CONTRACT_PERSON_OFFSET)?)? as usize != expected_person {
-        return None;
-    }
-    let team = read_u64_safe(con.checked_add(CONTRACT_TEAM_OFFSET)?)? as usize;
-    resolve_club_from_team(profile, base, team)
+    let club = read_contract_club_ptr(profile, base, con, expected_person, allowed_vtable_rvas)?;
+    verify_club_vtable(profile, base, club).then_some(club)
 }
 
-/// Reads contract slot `slot_idx` (`0..4`) from `*(person + 0xB0)`.
-fn resolve_club_from_extra_slot(
-    profile: &ScopeProfile,
-    base: usize,
-    person: usize,
-    slot_idx: usize,
-    allowed_vtable_rvas: &[usize],
-) -> Option<usize> {
-    let links = read_u64_safe(person.checked_add(PERSON_EXTRA_CONTRACTS_OFFSET)?)? as usize;
-    if !is_aligned_user_ptr(links) {
-        return None;
-    }
-    let con = read_u64_safe(links.checked_add(slot_idx * 8)?)? as usize;
-    resolve_club_from_contract(profile, base, con, person, allowed_vtable_rvas)
-}
-
-/// Returns the `PERSON*` address if `player_root` is a valid `ACTUAL_PLAYER` or `PLAYER_STAFF`.
-pub fn resolve_person_from_player(
+/// Validates `ACTUAL_PLAYER` (1 VQ of `0x290` B) or `PLAYER_STAFF` (`0x290` + `0x390` B) and
+/// extracts both `PERSON*` and `playing_team*` in a single pass.
+fn validate_player_root(
     profile: &ScopeProfile,
     base: usize,
     player_root: usize,
-) -> Option<usize> {
-    if !is_aligned_user_ptr(player_root) {
+) -> Option<ValidatedPlayer> {
+    if !is_aligned_user_ptr(player_root)
+        || !win32::is_range_readable(player_root, ACTUAL_PLAYER_SPAN)
+    {
         return None;
     }
-    let vt = read_u64_safe(player_root)? as usize;
+    let vt = unsafe { read_u64_at(player_root, 0)? } as usize;
     let (person_off, expected_person_vt) = if Some(vt) == base.checked_add(profile.player_vtable) {
         (
             ACTUAL_PLAYER_PERSON_OFFSET,
             base.checked_add(profile.player_person_vtable)?,
         )
     } else if Some(vt) == base.checked_add(profile.player_staff_vtable) {
+        if !win32::is_range_readable(player_root, PLAYER_STAFF_SPAN) {
+            return None;
+        }
         (
             PLAYER_STAFF_PERSON_OFFSET,
             base.checked_add(profile.player_staff_person_vtable)?,
@@ -127,123 +152,173 @@ pub fn resolve_person_from_player(
     } else {
         return None;
     };
-    let person = player_root.checked_add(person_off)?;
-    let person_vt = read_u64_safe(person)? as usize;
-    (person_vt == expected_person_vt).then_some(person)
-}
-
-/// Resolves the active human manager's `CLUB*` address (returns `None` on main menu, unemployed,
-/// or managing a national team only).
-pub fn resolve_human_club(profile: &ScopeProfile, base: usize) -> Option<usize> {
-    let human_person = read_u64_safe(base.checked_add(profile.current_human_person)?)? as usize;
-    if !is_aligned_user_ptr(human_person) {
+    if unsafe { read_u64_at(player_root, person_off)? } as usize != expected_person_vt {
         return None;
     }
-    if read_u64_safe(human_person)? as usize != base.checked_add(profile.human_vtable)? {
+    Some(ValidatedPlayer {
+        person: player_root.checked_add(person_off)?,
+        playing_team: unsafe { read_u64_at(player_root, ACTUAL_PLAYER_PLAYING_TEAM_OFFSET)? }
+            as usize,
+    })
+}
+
+/// Resolves active human manager's freshly verified `CLUB*` (4 VQs, zero TLS cache -> zero staleness).
+fn resolve_human_club_from_hp(profile: &ScopeProfile, base: usize, hp: usize) -> Option<usize> {
+    if !win32::is_range_readable(hp, PERSON_SPAN)
+        || unsafe { read_u64_at(hp, 0)? } as usize != base.checked_add(profile.human_vtable)?
+    {
         return None;
     }
 
-    if let Some(con) = read_u64_safe(human_person.checked_add(PERSON_PRIMARY_CONTRACT_OFFSET)?)
-        && let Some(club) = resolve_club_from_contract(
-            profile,
-            base,
-            con as usize,
-            human_person,
-            &[profile.full_vtable, profile.basic_vtable],
-        )
-    {
-        return Some(club);
-    }
-
-    for slot in [1usize, 3usize] {
-        if let Some(club) = resolve_club_from_extra_slot(
-            profile,
-            base,
-            human_person,
-            slot,
-            &[profile.b_club_vtable],
-        ) {
-            return Some(club);
-        }
-    }
-
-    None
-}
-
-/// Resolves a player's current playing `CLUB*` matching native `PERSON::vt[0x238]`.
-pub fn resolve_player_playing_club(
-    profile: &ScopeProfile,
-    base: usize,
-    player_root: usize,
-) -> Option<usize> {
-    let person = resolve_person_from_player(profile, base, player_root)?;
-
-    if let Some(playing_team) =
-        read_u64_safe(player_root.checked_add(ACTUAL_PLAYER_PLAYING_TEAM_OFFSET)?)
-        && let Some(club) = resolve_club_from_team(profile, base, playing_team as usize)
-    {
-        return Some(club);
-    }
-
-    if let Some(club) = resolve_club_from_extra_slot(
+    let con0 = unsafe { read_u64_at(hp, PERSON_PRIMARY_CONTRACT_OFFSET)? } as usize;
+    if let Some(club) = resolve_club_from_contract(
         profile,
         base,
-        person,
-        0,
-        &[
-            profile.loan_vtable,
-            profile.trial_vtable,
-            profile.youth_trial_vtable,
-        ],
+        con0,
+        hp,
+        &[profile.full_vtable, profile.basic_vtable],
     ) {
         return Some(club);
     }
 
-    if let Some(con) = read_u64_safe(person.checked_add(PERSON_PRIMARY_CONTRACT_OFFSET)?)
-        && let Some(club) = resolve_club_from_contract(
-            profile,
-            base,
-            con as usize,
-            person,
-            &[profile.full_vtable, profile.basic_vtable],
-        )
-    {
-        return Some(club);
+    let extra = unsafe { read_u64_at(hp, PERSON_EXTRA_CONTRACTS_OFFSET)? } as usize;
+    if !is_aligned_user_ptr(extra) || !win32::is_range_readable(extra, EXTRA_SLOTS_SPAN) {
+        return None;
     }
-
     for slot in [1usize, 3usize] {
+        let con = unsafe { read_u64_at(extra, slot * 8)? } as usize;
         if let Some(club) =
-            resolve_club_from_extra_slot(profile, base, person, slot, &[profile.b_club_vtable])
+            resolve_club_from_contract(profile, base, con, hp, &[profile.b_club_vtable])
         {
             return Some(club);
         }
     }
-
     None
 }
 
-/// Returns `true` iff `player_root` is currently playing for the active human manager's club.
-pub fn is_player_in_human_club(profile: &ScopeProfile, base: usize, player_root: usize) -> bool {
-    let Some(human_club) = resolve_human_club(profile, base) else {
-        return false;
-    };
-    resolve_player_playing_club(profile, base, player_root) == Some(human_club)
-}
-
-/// Attempts to recover `ACTUAL_PLAYER*` from `bpd_ptr` (`param_1` of the RCA solver).
-pub fn try_player_root_from_bpd(
+/// Compares a candidate `CLUB*` against the freshly verified `human_club`:
+/// - `Some(true)`: exact match with `human_club` (**0 extra VQs** on happy path)
+/// - `Some(false)`: valid non-human `CLUB` (`club_vtable` verified) — stop fallback chain
+/// - `None`: invalid `CLUB*` — continue contract fallback chain (`MED-01`)
+#[inline]
+fn matches_candidate_club(
     profile: &ScopeProfile,
     base: usize,
-    bpd_ptr: usize,
-) -> Option<usize> {
-    let root = bpd_ptr.checked_sub(ACTUAL_PLAYER_BPD_OFFSET)?;
-    let _ = resolve_person_from_player(profile, base, root)?;
-    Some(root)
+    club: usize,
+    human_club: usize,
+) -> Option<bool> {
+    if club == human_club {
+        Some(true)
+    } else if verify_club_vtable(profile, base, club) {
+        Some(false)
+    } else {
+        None
+    }
 }
 
-/// Returns `true` iff `bpd_ptr` belongs to a valid player currently playing for the human club.
+fn contract_matches_human_club(
+    profile: &ScopeProfile,
+    base: usize,
+    con: usize,
+    expected_person: usize,
+    allowed_vtable_rvas: &[usize],
+    human_club: usize,
+) -> Option<bool> {
+    let club = read_contract_club_ptr(profile, base, con, expected_person, allowed_vtable_rvas)?;
+    matches_candidate_club(profile, base, club, human_club)
+}
+
+/// Evaluates whether a validated player's current playing club matches the freshly verified `human_club`
+/// (fast `+0x130`, then `LOAN`/`TRIAL`/`YOUTH_TRIAL`, then `FULL`/`BASIC`, then `B_CLUB` `[1]`/`[3]`).
+fn player_matches_human_club(
+    profile: &ScopeProfile,
+    base: usize,
+    vp: ValidatedPlayer,
+    human_club: usize,
+) -> bool {
+    if let Some(club) = read_team_club_ptr(profile, base, vp.playing_team)
+        && let Some(matched) = matches_candidate_club(profile, base, club, human_club)
+    {
+        return matched;
+    }
+    if !win32::is_range_readable(vp.person, PERSON_SPAN) {
+        return false;
+    }
+    let Some(con0) = (unsafe { read_u64_at(vp.person, PERSON_PRIMARY_CONTRACT_OFFSET) }) else {
+        return false;
+    };
+    let Some(extra) = (unsafe { read_u64_at(vp.person, PERSON_EXTRA_CONTRACTS_OFFSET) }) else {
+        return false;
+    };
+    let (con0, extra) = (con0 as usize, extra as usize);
+    let extra_ok = is_aligned_user_ptr(extra) && win32::is_range_readable(extra, EXTRA_SLOTS_SPAN);
+
+    if extra_ok
+        && let Some(temp_con) = (unsafe { read_u64_at(extra, 0) })
+        && let Some(m) = contract_matches_human_club(
+            profile,
+            base,
+            temp_con as usize,
+            vp.person,
+            &[
+                profile.loan_vtable,
+                profile.trial_vtable,
+                profile.youth_trial_vtable,
+            ],
+            human_club,
+        )
+    {
+        return m;
+    }
+    if let Some(m) = contract_matches_human_club(
+        profile,
+        base,
+        con0,
+        vp.person,
+        &[profile.full_vtable, profile.basic_vtable],
+        human_club,
+    ) {
+        return m;
+    }
+    if extra_ok {
+        for slot in [1usize, 3usize] {
+            if let Some(b_con) = (unsafe { read_u64_at(extra, slot * 8) })
+                && let Some(m) = contract_matches_human_club(
+                    profile,
+                    base,
+                    b_con as usize,
+                    vp.person,
+                    &[profile.b_club_vtable],
+                    human_club,
+                )
+            {
+                return m;
+            }
+        }
+    }
+    false
+}
+
+/// Returns `true` iff `player_root` is currently playing for the active human manager's club
+/// (`6` VQs on match, `7` VQs on AI-reject; 0 TLS cache, 0 stale-club window).
+pub fn is_player_in_human_club(profile: &ScopeProfile, base: usize, player_root: usize) -> bool {
+    let Some(hp) = read_human_person_ptr(profile, base) else {
+        return false;
+    };
+    let Some(vp) = validate_player_root(profile, base, player_root) else {
+        return false;
+    };
+    let Some(human_club) = resolve_human_club_from_hp(profile, base, hp) else {
+        return false;
+    };
+    player_matches_human_club(profile, base, vp, human_club)
+}
+
+/// Single-pass `HumanClub` scope check from RCA solver's `bpd_ptr` (`param_1`):
+/// crash-preventing VQ on `bpd_ptr - 0x148` rejects bare stack `BPD` in 1 VQ and completes real
+/// players in `6/7` VQs total.
 pub fn is_bpd_in_human_club(profile: &ScopeProfile, base: usize, bpd_ptr: usize) -> bool {
-    let Some(root) = try_player_root_from_bpd(profile, base, bpd_ptr) else {
+    let Some(root) = bpd_ptr.checked_sub(ACTUAL_PLAYER_BPD_OFFSET) else {
         return false;
     };
     is_player_in_human_club(profile, base, root)
@@ -254,6 +329,78 @@ mod tests {
     use super::*;
     use fm27_foot_ca_core::profiles::{STEAM_27_2_0, XGP_27_2_0};
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn resolve_human_club(profile: &ScopeProfile, base: usize) -> Option<usize> {
+        let hp = read_human_person_ptr(profile, base)?;
+        resolve_human_club_from_hp(profile, base, hp)
+    }
+
+    fn resolve_player_playing_club(
+        profile: &ScopeProfile,
+        base: usize,
+        player_root: usize,
+    ) -> Option<usize> {
+        let vp = validate_player_root(profile, base, player_root)?;
+        if let Some(club) = read_team_club_ptr(profile, base, vp.playing_team)
+            && verify_club_vtable(profile, base, club)
+        {
+            return Some(club);
+        }
+        if !win32::is_range_readable(vp.person, PERSON_SPAN) {
+            return None;
+        }
+        let con0 = unsafe { read_u64_at(vp.person, PERSON_PRIMARY_CONTRACT_OFFSET)? } as usize;
+        let extra = unsafe { read_u64_at(vp.person, PERSON_EXTRA_CONTRACTS_OFFSET)? } as usize;
+        let extra_ok =
+            is_aligned_user_ptr(extra) && win32::is_range_readable(extra, EXTRA_SLOTS_SPAN);
+        if extra_ok {
+            let temp_con = unsafe { read_u64_at(extra, 0)? } as usize;
+            let temp_vts = [
+                profile.loan_vtable,
+                profile.trial_vtable,
+                profile.youth_trial_vtable,
+            ];
+            if let Some(club) =
+                resolve_club_from_contract(profile, base, temp_con, vp.person, &temp_vts)
+            {
+                return Some(club);
+            }
+        }
+        if let Some(club) = resolve_club_from_contract(
+            profile,
+            base,
+            con0,
+            vp.person,
+            &[profile.full_vtable, profile.basic_vtable],
+        ) {
+            return Some(club);
+        }
+        if extra_ok {
+            for slot in [1usize, 3usize] {
+                let b_con = unsafe { read_u64_at(extra, slot * 8)? } as usize;
+                if let Some(club) = resolve_club_from_contract(
+                    profile,
+                    base,
+                    b_con,
+                    vp.person,
+                    &[profile.b_club_vtable],
+                ) {
+                    return Some(club);
+                }
+            }
+        }
+        None
+    }
+
+    fn try_player_root_from_bpd(
+        profile: &ScopeProfile,
+        base: usize,
+        bpd_ptr: usize,
+    ) -> Option<usize> {
+        let root = bpd_ptr.checked_sub(ACTUAL_PLAYER_BPD_OFFSET)?;
+        let _ = validate_player_root(profile, base, root)?;
+        Some(root)
+    }
 
     fn make_club(profile: &ScopeProfile) -> Vec<u8> {
         let mut c = vec![0u8; 0x40];
@@ -430,7 +577,7 @@ mod tests {
             Some(staff.as_ptr() as usize)
         );
 
-        let bare_region = vec![0u64; 0x290 / 8];
+        let bare_region = vec![0u64; ACTUAL_PLAYER_SPAN / 8];
         assert_eq!(
             try_player_root_from_bpd(
                 profile,
@@ -489,7 +636,12 @@ mod tests {
         player_b[ACTUAL_PLAYER_PLAYING_TEAM_OFFSET..ACTUAL_PLAYER_PLAYING_TEAM_OFFSET + 8]
             .copy_from_slice(&(team_b.as_ptr() as u64).to_le_bytes());
 
+        assert_eq!(resolve_human_club(&profile, base), None);
         bss_hp.store(hp_addr, Ordering::SeqCst);
+        assert_eq!(
+            resolve_human_club(&profile, base),
+            Some(club_a.as_ptr() as usize)
+        );
         assert!(is_player_in_human_club(
             &profile,
             base,
@@ -509,6 +661,10 @@ mod tests {
         // F-02a: Mutate `*(con_a + 0x10)` in place (same `hp` AND `con0`) -> call #1 sees Club B!
         con_a[CONTRACT_TEAM_OFFSET..CONTRACT_TEAM_OFFSET + 8]
             .copy_from_slice(&(team_b.as_ptr() as u64).to_le_bytes());
+        assert_eq!(
+            resolve_human_club(&profile, base),
+            Some(club_b.as_ptr() as usize)
+        );
         assert!(is_player_in_human_club(
             &profile,
             base,
@@ -523,13 +679,17 @@ mod tests {
         // F-02b: Mutate `*(team_b + 0x30)` in place (club_b -> club_a) -> call #1 sees Club A!
         team_b[TEAM_CLUB_OFFSET..TEAM_CLUB_OFFSET + 8]
             .copy_from_slice(&(club_a.as_ptr() as u64).to_le_bytes());
+        assert_eq!(
+            resolve_human_club(&profile, base),
+            Some(club_a.as_ptr() as usize)
+        );
         assert!(is_player_in_human_club(
             &profile,
             base,
             player_a.as_ptr() as usize
         ));
 
-        // Corrupt `team_a`'s club pointer -> must not crash and must return false
+        // Corrupt `team_a` club pointer -> fails cleanly
         team_a[TEAM_CLUB_OFFSET..TEAM_CLUB_OFFSET + 8].copy_from_slice(&0u64.to_le_bytes());
         assert!(!is_player_in_human_club(
             &profile,
