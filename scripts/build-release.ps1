@@ -9,7 +9,7 @@
 #>
 [CmdletBinding()]
 param(
-    [string]$Version = "1.0.1",
+    [string]$Version = "1.1.0",
     [string]$Fm27Dir = ""
 )
 
@@ -102,6 +102,8 @@ function Find-Fm27BepInExDir {
     }
     $candidates.Add("D:\SteamLibrary\steamapps\common\Football Manager 27")
     $candidates.Add("C:\Program Files (x86)\Steam\steamapps\common\Football Manager 27")
+    $candidates.Add("C:\XboxGames\Football Manager 27\Content")
+    $candidates.Add("D:\XboxGames\Football Manager 27\Content")
 
     foreach ($dir in ($candidates | Select-Object -Unique)) {
         if (-not (Test-Path -LiteralPath $dir -PathType Container)) { continue }

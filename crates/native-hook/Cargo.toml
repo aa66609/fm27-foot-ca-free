@@ -1,8 +1,8 @@
 [package]
 name = "fm27-foot-ca-hook"
-version = "1.0.1"
+version = "1.1.0"
 edition = "2024"
-description = "FM27 27.2.0 native x64 hook DLL implementing F2-CliffSafe foot-free CA on FUN_1817b2410 and FUN_1817bc2d0"
+description = "FM27 27.2.0 (Steam & Xbox Game Pass) native x64 hook DLL implementing F2-CliffSafe foot-free CA on the RCA solver and allocator wrapper"
 
 [lib]
 name = "fm27_foot_ca_hook"

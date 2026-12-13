@@ -3,12 +3,14 @@
 mod hooks;
 mod hot_reload;
 mod logger;
+mod profiles;
 mod scope;
 mod trampoline;
 mod win32;
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(windows)]
 use std::time::{Duration, Instant};
 
 use hot_reload::HotFootCaConfig;
@@ -55,7 +57,10 @@ pub extern "C" fn fm27_foot_ca_start(
     };
 
     logger::init(&log_path);
-    logger::info("FM27 Foot-Free CA v1.0.1 native hook starting...");
+    logger::info(&format!(
+        "FM27 Foot-Free CA v{} native hook starting...",
+        env!("CARGO_PKG_VERSION")
+    ));
 
     let hot_cfg = match HotFootCaConfig::load_initial(cfg_path, None) {
         Ok(c) => c,
@@ -81,18 +86,33 @@ pub extern "C" fn fm27_foot_ca_start(
 
 #[cfg(windows)]
 fn worker_main(hot_cfg: HotFootCaConfig) {
-    let deadline = Instant::now() + Duration::from_secs(300);
+    const WAIT_TIMEOUT_SECS: u64 = 600;
+    const SLOW_BOOT_NOTICE_SECS: u64 = 60;
+
+    let started = Instant::now();
+    let deadline = started + Duration::from_secs(WAIT_TIMEOUT_SECS);
+    let slow_notice_at = started + Duration::from_secs(SLOW_BOOT_NOTICE_SECS);
+    let mut logged_slow_notice = false;
     let mut base = None;
+
     while Instant::now() < deadline {
         if let Some(b) = win32::find_module_base("game_plugin.dll") {
             base = Some(b);
             break;
         }
+        if !logged_slow_notice && Instant::now() >= slow_notice_at {
+            logger::info(&format!(
+                "Still waiting for game_plugin.dll after {SLOW_BOOT_NOTICE_SECS}s (normal during cold boot or Xbox Live / Game Pass initialization; timeout {WAIT_TIMEOUT_SECS}s)..."
+            ));
+            logged_slow_notice = true;
+        }
         std::thread::sleep(Duration::from_millis(100));
     }
 
     let Some(module_base) = base else {
-        logger::error("Timed out waiting 300s for game_plugin.dll to load — hooks not installed.");
+        logger::error(&format!(
+            "Timed out waiting {WAIT_TIMEOUT_SECS}s for game_plugin.dll to load — hooks not installed."
+        ));
         STARTED.store(false, Ordering::Release);
         return;
     };
@@ -106,13 +126,13 @@ fn worker_main(hot_cfg: HotFootCaConfig) {
 #[cfg(not(windows))]
 fn worker_main(_hot_cfg: HotFootCaConfig) {}
 
-/// Diagnostic counter: total RCA solver (`0x17B2410`) hook invocations in scope.
+/// Diagnostic counter: total RCA solver hook invocations in scope.
 #[unsafe(no_mangle)]
 pub extern "C" fn fm27_foot_ca_rca_hits() -> u64 {
     hooks::rca_hits()
 }
 
-/// Diagnostic counter: total allocator wrapper (`0x17BC2D0`) hook invocations in scope.
+/// Diagnostic counter: total CA-to-attributes allocator wrapper hook invocations in scope.
 #[unsafe(no_mangle)]
 pub extern "C" fn fm27_foot_ca_alloc_hits() -> u64 {
     hooks::alloc_hits()

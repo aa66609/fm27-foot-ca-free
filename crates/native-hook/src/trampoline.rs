@@ -1,8 +1,10 @@
 //! Safe 19-byte x86-64 absolute indirect jump trampoline (`FF 25 00 00 00 00 <u64> + 5× NOP`).
 //!
-//! Both FM27 `27.2.0` targets (`0x17B2410` and `0x17BC2D0`) begin with an identical 19-byte
-//! RIP-independent prologue (`8× push` + `sub rsp, imm32`), allowing zero-relocation detours
-//! anywhere in the 64-bit address space without ±2 GiB near-allocation failure risks.
+//! Across all verified FM27 `27.2.0` [`crate::profiles::BuildProfile`] targets (Steam and
+//! Xbox Game Pass), both the RCA solver and allocator wrapper begin with a 19-byte
+//! RIP-independent `8× push` + `sub rsp, imm32` prologue (checked per-profile), allowing
+//! zero-relocation detours anywhere in the 64-bit address space without ±2 GiB near-allocation
+//! failure risks.
 //!
 //! Two-phase installation (`prepare` -> publish runtime -> `activate_all_quiesced`) guarantees:
 //! 1. `RUNTIME` is fully initialized BEFORE any live instruction byte is overwritten (`B1`).

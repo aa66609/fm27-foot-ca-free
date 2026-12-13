@@ -1,15 +1,15 @@
-//! FM27 `27.2.0+2531741` 2-hook native runtime (`FUN_1817b2410` + `FUN_1817bc2d0`).
+//! FM27 `27.2.0+2531741` (Steam & Xbox Game Pass) 2-hook native runtime (RCA solver + allocator wrapper).
 //!
-//! Strictly avoids hooking `FUN_1817b6040` (which breaks `fm27-studio`'s `ca_allocator_current`
-//! `[rsp+0x580] == base+0x17BC653` guard and misses `param_8` `asStack_ea`).
+//! Strictly avoids hooking the inner allocator core (`FUN_1817b6040` / XGP `0x165DC80`), which
+//! preserves `fm27-studio`'s `ca_allocator_current` caller guard and `param_8` `asStack_ea`.
 //! Implements every converged Round-2 (`R2-01`..`R2-11`), Tri-Review (`B1`..`B3`, `A3`, `A5`),
-//! and `/boost` full-call-graph audit (`v1.0.1`) invariant:
-//! - Strict PE identity gate (`TS=0x6B132166`, `SOI=0x17FCC000`) + exact 19B prologue checks.
+//! and `/boost` full-call-graph audit invariant across all verified [`BuildProfile`]s:
+//! - Strict PE identity gate (`(TimeDateStamp, SizeOfImage)`) + exact per-profile 19B prologue checks.
 //! - Publish `RUNTIME` BEFORE activating any live hook patch inside a single thread-quiesced window (`B1`/`B2`).
-//! - Capture exact caller return address via Win64 SEH-annotated `global_asm!` thunk on `0x17B2410`,
+//! - Capture exact caller return address via Win64 SEH-annotated `global_asm!` thunk on the RCA solver,
 //!   passing untouched vanilla real-foot RCA to cross-position ranking & paired injury-delta callers
-//!   (`0x37C61D7`, `0x17711F2`, and atomic 3-site group `{0x2F93AF5, 0x2F93B4E, 0x2F95435}`).
-//! - Never mutates live `param_1` in `0x17B2410` (always evaluates on `0x50`B stack `shadow_bpd`).
+//!   (`profile.rca_passthrough_ret_rvas`: annual `best_pos`, position retraining, and atomic 3-site injury group).
+//! - Never mutates live `param_1` in the RCA solver (always evaluates on `0x50`B stack `shadow_bpd`).
 //! - Pre-resolves `best_pos (+0x270)` on untouched real feet via vanilla `orig_rca` before spoofing (`B3`).
 //! - Selects virtual feet via exact `dVar90` + boundary dual-shadow check (`|strong - dVar90| <= 5`),
 //!   stripping active non-foot temporary modifiers (`player + 0x1B8`) from post-alloc probes (`A3`).
@@ -29,46 +29,13 @@ use fm27_foot_ca_core::{FootCaConfig, FootCaMode, FootCaScope};
 
 use crate::hot_reload::HotFootCaConfig;
 use crate::logger;
+#[cfg(all(windows, target_arch = "x86_64"))]
+use crate::profiles;
+use crate::profiles::BuildProfile;
 use crate::scope;
-use crate::trampoline::PATCH_LEN;
 #[cfg(windows)]
 use crate::trampoline::Trampoline19;
 use crate::win32;
-
-pub const EXPECTED_PE_TIMESTAMP: u32 = 0x6B13_2166;
-pub const EXPECTED_SIZE_OF_IMAGE: u32 = 0x17FC_C000;
-
-pub const RVA_RCA_SOLVER: usize = 0x17B_2410;
-pub const RVA_ALLOC_WRAPPER: usize = 0x17B_C2D0;
-
-/// Exact verified 19-byte prologue of `FUN_1817b2410` (`27.2.0+2531741`).
-pub const PROLOGUE_17B2410: [u8; PATCH_LEN] = [
-    0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x81, 0xEC, 0x68,
-    0x04, 0x00, 0x00,
-];
-
-/// Exact verified 19-byte prologue of `FUN_1817bc2d0` (`27.2.0+2531741`).
-pub const PROLOGUE_17BC2D0: [u8; PATCH_LEN] = [
-    0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x81, 0xEC, 0xA8,
-    0x01, 0x00, 0x00,
-];
-
-/// Caller return-address RVAs inside `game_plugin.dll` (`27.2.0+2531741`) that MUST receive
-/// untouched vanilla real-foot RCA from `FUN_1817b2410`:
-/// - `0x37C61D7`: `player_dev_loop` (`0x1837C61D2`) annual `best_pos (+0x270)` recalculation.
-///   Prevents cross-position `foot_w` inversion from corrupting `[player + 0x270]`, transfer
-///   valuation (`0x180CA6356`), `ACTUAL_PLAYER::vt[0x4C8]` (`0x1816F9840`), and `.fm` saves.
-/// - `0x17711F2`: `FUN_181770640` (`0x1817711ED`) position-retraining recommendation ranking.
-/// - `0x2F93AF5`, `0x2F93B4E`, `0x2F95435`: ALL THREE `FUN_182f91500` severe-injury permanent
-///   CA-loss call sites (`RCA_before` ×2 + `RCA_after` ×1). MUST remain an atomic group so
-///   `RCA_after - RCA_before` never mixes vanilla and foot-free scales!
-pub const RCA_VANILLA_PASSTHROUGH_RET_RVAS: [usize; 5] = [
-    0x37C_61D7,
-    0x177_11F2,
-    0x2F9_3AF5,
-    0x2F9_3B4E,
-    0x2F9_5435,
-];
 
 const ACTUAL_PLAYER_TEMP_MODS_OFFSET: usize = 0x1B8; // param_2[0x37] -> std::vector<u16>*
 const ACTUAL_PLAYER_STORED_CA_OFFSET: usize = 0x264; // i16
@@ -80,6 +47,7 @@ pub type AllocWrapperFn = extern "C" fn(*mut u8, *mut u8, u8, u8, *const u8);
 
 struct HookRuntime {
     module_base: usize,
+    profile: &'static BuildProfile,
     config: HotFootCaConfig,
     orig_rca_addr: AtomicUsize,
     orig_alloc_addr: AtomicUsize,
@@ -91,9 +59,9 @@ static ALLOC_HITS: AtomicU64 = AtomicU64::new(0);
 static LAST_MODE_CODE: AtomicU32 = AtomicU32::new(0);
 
 thread_local! {
-    /// Prevents recursion when our hooks invoke `orig_17b2410` or `orig_17bc2d0`.
+    /// Prevents recursion when our hooks invoke the original RCA solver or allocator wrapper.
     static IN_RCA_DETOUR: Cell<bool> = const { Cell::new(false) };
-    /// True while inside `orig_17bc2d0` running on an already-spoofed `shadow_bpd`.
+    /// True while inside the original allocator wrapper running on an already-spoofed `shadow_bpd`.
     static IN_ALLOC_DETOUR: Cell<bool> = const { Cell::new(false) };
 }
 
@@ -104,18 +72,22 @@ impl Drop for BoolResetGuard<'_> {
     }
 }
 
-/// Returns `true` iff `caller_ret_addr` belongs to a verified `game_plugin.dll` call site that
-/// requires untouched vanilla real-foot RCA (`best_pos` ranking, position retraining, or the
-/// atomic 3-site severe-injury `RCA_after - RCA_before` group).
+/// Returns `true` iff `caller_ret_addr` belongs to a verified `game_plugin.dll` call site in
+/// `profile` that requires untouched vanilla real-foot RCA (`best_pos` ranking, position
+/// retraining, or the atomic 3-site severe-injury `RCA_after - RCA_before` group).
 #[inline]
-pub fn should_passthrough_rca_caller(module_base: usize, caller_ret_addr: usize) -> bool {
+pub fn should_passthrough_rca_caller(
+    profile: &BuildProfile,
+    module_base: usize,
+    caller_ret_addr: usize,
+) -> bool {
     let Some(rva) = caller_ret_addr.checked_sub(module_base) else {
         return false;
     };
-    RCA_VANILLA_PASSTHROUGH_RET_RVAS.contains(&rva)
+    profile.rca_passthrough_ret_rvas.contains(&rva)
 }
 
-// Win64 SEH-annotated entry thunk for `FUN_1817b2410` (`0x17B2410`).
+// Win64 SEH-annotated entry thunk for the RCA solver (`profile.rva_rca_solver`).
 //
 // Because `Trampoline19` tail-jumps (`FF 25`) directly here without modifying `RSP`,
 // `[rsp]` on entry is the exact caller return address inside `game_plugin.dll`.
@@ -138,7 +110,7 @@ std::arch::global_asm!(
     "add rsp, 0x28",
     "ret",
     ".seh_endproc",
-    impl_fn = sym detour_rca_17b2410_impl,
+    impl_fn = sym detour_rca_solver_impl,
 );
 
 #[cfg(all(windows, target_arch = "x86_64"))]
@@ -313,30 +285,32 @@ pub fn install_hooks(module_base: usize, config: HotFootCaConfig) -> Result<(), 
     let pe = win32::read_pe_identity(module_base)
         .ok_or_else(|| format!("failed to read PE header at {module_base:#x}"))?;
 
-    if pe.time_date_stamp != EXPECTED_PE_TIMESTAMP || pe.size_of_image != EXPECTED_SIZE_OF_IMAGE {
+    let Some(profile) = profiles::find_build_profile(pe.time_date_stamp, pe.size_of_image) else {
         return Err(format!(
-            "unsupported game_plugin.dll build (TS={:#x} SOI={:#x}, expected FM27 27.2.0 TS={:#x} SOI={:#x}) — refusing to patch safely",
-            pe.time_date_stamp, pe.size_of_image, EXPECTED_PE_TIMESTAMP, EXPECTED_SIZE_OF_IMAGE
+            "unsupported game_plugin.dll build (TS={:#x} SOI={:#x}; supported: {}) — refusing to patch safely",
+            pe.time_date_stamp,
+            pe.size_of_image,
+            profiles::format_supported_builds()
         ));
-    }
+    };
 
-    let rca_addr = module_base + RVA_RCA_SOLVER;
-    let alloc_addr = module_base + RVA_ALLOC_WRAPPER;
+    let rca_addr = module_base + profile.rva_rca_solver;
+    let alloc_addr = module_base + profile.rva_alloc_wrapper;
 
     // Phase 1: Prepare both trampolines without modifying any byte of game_plugin.dll.
     let mut rca_tramp = unsafe {
         Trampoline19::prepare(
             rca_addr,
             fm27_foot_ca_rca_entry as *const () as usize,
-            Some(&PROLOGUE_17B2410),
+            Some(&profile.prologue_rca),
         )?
     };
 
     let mut alloc_tramp = match unsafe {
         Trampoline19::prepare(
             alloc_addr,
-            detour_alloc_17bc2d0 as *const () as usize,
-            Some(&PROLOGUE_17BC2D0),
+            detour_alloc_wrapper as *const () as usize,
+            Some(&profile.prologue_alloc),
         )
     } {
         Ok(t) => t,
@@ -352,6 +326,7 @@ pub fn install_hooks(module_base: usize, config: HotFootCaConfig) -> Result<(), 
 
     let rt = RUNTIME.get_or_init(|| HookRuntime {
         module_base,
+        profile,
         config,
         orig_rca_addr: AtomicUsize::new(0),
         orig_alloc_addr: AtomicUsize::new(0),
@@ -367,7 +342,11 @@ pub fn install_hooks(module_base: usize, config: HotFootCaConfig) -> Result<(), 
     }
 
     logger::info(&format!(
-        "Installed FM27 27.2.0 Foot-Free CA v1.0.1 hooks on game_plugin.dll @ {module_base:#x}: 0x17B2410 + 0x17BC2D0 (mode={}, scope={})",
+        "Installed {} Foot-Free CA v{} hooks on game_plugin.dll @ {module_base:#x}: {:#x} + {:#x} (mode={}, scope={})",
+        rt.profile.display_name,
+        env!("CARGO_PKG_VERSION"),
+        rt.profile.rva_rca_solver,
+        rt.profile.rva_alloc_wrapper,
         initial_cfg.mode.format_value(),
         initial_cfg.scope.as_str()
     ));
@@ -518,8 +497,10 @@ fn should_apply_rca_scope(rt: &HookRuntime, cfg: FootCaConfig, bpd_ptr: usize) -
     match cfg.scope {
         FootCaScope::Global => true,
         FootCaScope::HumanClub => {
-            if let Some(root) = scope::try_player_root_from_bpd(rt.module_base, bpd_ptr) {
-                scope::is_player_in_human_club(rt.module_base, root)
+            if let Some(root) =
+                scope::try_player_root_from_bpd(&rt.profile.scope, rt.module_base, bpd_ptr)
+            {
+                scope::is_player_in_human_club(&rt.profile.scope, rt.module_base, root)
             } else {
                 false
             }
@@ -527,9 +508,9 @@ fn should_apply_rca_scope(rt: &HookRuntime, cfg: FootCaConfig, bpd_ptr: usize) -
     }
 }
 
-/// Hook 1 implementation: `FUN_1817b2410` (Player RCA Fixed-Point Solver) with exact `caller_ret_addr`.
+/// Hook 1 implementation: Player RCA Fixed-Point Solver (`profile.rva_rca_solver`) with exact `caller_ret_addr`.
 #[cfg_attr(not(all(windows, target_arch = "x86_64")), allow(dead_code))]
-extern "C" fn detour_rca_17b2410_impl(
+extern "C" fn detour_rca_solver_impl(
     param_1: *const u8,
     param_2: i16,
     param_3: i8,
@@ -544,7 +525,7 @@ extern "C" fn detour_rca_17b2410_impl(
     let bypass = IN_RCA_DETOUR.with(|f| f.get())
         || IN_ALLOC_DETOUR.with(|f| f.get())
         || param_1.is_null()
-        || should_passthrough_rca_caller(rt.module_base, caller_ret_addr);
+        || should_passthrough_rca_caller(rt.profile, rt.module_base, caller_ret_addr);
     if bypass {
         return orig(param_1, param_2, param_3, param_4);
     }
@@ -568,7 +549,8 @@ extern "C" fn detour_rca_17b2410_impl(
         // Observe mode: strictly 0 mutations, log periodic telemetry
         if hits == 1 || hits % 5000 == 0 {
             logger::info(&format!(
-                "Observe [0x17B2410]: rca_hits={hits} scope={} (dry-run, 0 bytes mutated)",
+                "Observe [{:#x}]: rca_hits={hits} scope={} (dry-run, 0 bytes mutated)",
+                rt.profile.rva_rca_solver,
                 cfg.scope.as_str()
             ));
         }
@@ -586,7 +568,8 @@ extern "C" fn detour_rca_17b2410_impl(
         let rca = eval_cliff_safe_rca(orig, &live_bpd, param_2, param_3, param_4, f_ref_raw);
         if hits == 1 || hits % 25000 == 0 {
             logger::info(&format!(
-                "Active [0x17B2410]: rca_hits={hits} mode={} scope={} last_rca={}",
+                "Active [{:#x}]: rca_hits={hits} mode={} scope={} last_rca={}",
+                rt.profile.rva_rca_solver,
                 cfg.mode.format_value(),
                 cfg.scope.as_str(),
                 rca as i16
@@ -596,9 +579,9 @@ extern "C" fn detour_rca_17b2410_impl(
     })
 }
 
-/// Hook 2: `FUN_1817bc2d0` (CA-to-Attributes Allocator Wrapper).
+/// Hook 2: CA-to-Attributes Allocator Wrapper (`profile.rva_alloc_wrapper`).
 #[cfg_attr(not(all(windows, target_arch = "x86_64")), allow(dead_code))]
-extern "C" fn detour_alloc_17bc2d0(
+extern "C" fn detour_alloc_wrapper(
     param_1: *mut u8,
     param_2: *mut u8,
     param_3: u8,
@@ -633,7 +616,7 @@ extern "C" fn detour_alloc_17bc2d0(
     }
 
     if cfg.scope == FootCaScope::HumanClub
-        && !scope::is_player_in_human_club(rt.module_base, player_addr)
+        && !scope::is_player_in_human_club(&rt.profile.scope, rt.module_base, player_addr)
     {
         orig_alloc(param_1, param_2, param_3, param_4, param_5);
         return;
@@ -643,7 +626,8 @@ extern "C" fn detour_alloc_17bc2d0(
     let Some(f_ref_raw) = cfg.mode.f_ref_raw() else {
         if hits == 1 || hits % 1000 == 0 {
             logger::info(&format!(
-                "Observe [0x17BC2D0]: alloc_hits={hits} scope={} (dry-run, 0 bytes mutated)",
+                "Observe [{:#x}]: alloc_hits={hits} scope={} (dry-run, 0 bytes mutated)",
+                rt.profile.rva_alloc_wrapper,
                 cfg.scope.as_str()
             ));
         }
@@ -759,7 +743,8 @@ extern "C" fn detour_alloc_17bc2d0(
 
         if hits == 1 || hits % 2000 == 0 {
             logger::info(&format!(
-                "Active [0x17BC2D0]: alloc_hits={hits} mode={} scope={} pos={best_pos} ca={stored_ca} real_feet=({lf},{rf}) virt_feet=({},{})",
+                "Active [{:#x}]: alloc_hits={hits} mode={} scope={} pos={best_pos} ca={stored_ca} real_feet=({lf},{rf}) virt_feet=({},{})",
+                rt.profile.rva_alloc_wrapper,
                 cfg.mode.format_value(),
                 cfg.scope.as_str(),
                 chosen_feet.0,
@@ -794,19 +779,46 @@ mod tests {
     }
 
     #[test]
-    fn passthrough_filter_matches_exact_five_vanilla_call_sites() {
+    fn passthrough_filter_matches_exact_five_vanilla_call_sites_per_profile() {
+        use crate::profiles::{STEAM_27_2_0, XGP_27_2_0};
+
         let base = 0x1_8000_0000usize;
-        // Annual best_pos recalc, position retraining, and ALL THREE atomic injury-delta sites
-        for rva in [0x37C_61D7, 0x177_11F2, 0x2F9_3AF5, 0x2F9_3B4E, 0x2F9_5435] {
+        let steam_sites = [0x37C_61D7, 0x177_11F2, 0x2F9_3AF5, 0x2F9_3B4E, 0x2F9_5435];
+        let xgp_sites = [0x343_E872, 0x161_F26A, 0x2CB_7728, 0x2CB_778D, 0x2CB_A139];
+
+        // Steam sites match under Steam profile and MUST NOT match under XGP profile
+        for rva in steam_sites {
             assert!(
-                should_passthrough_rca_caller(base, base + rva),
-                "expected passthrough for RVA {rva:#x}"
+                should_passthrough_rca_caller(&STEAM_27_2_0, base, base + rva),
+                "expected Steam passthrough for RVA {rva:#x}"
+            );
+            assert!(
+                !should_passthrough_rca_caller(&XGP_27_2_0, base, base + rva),
+                "Steam RVA {rva:#x} must NOT match under XGP profile"
             );
         }
-        // UI/IGE RCA preview & monthly growth cap MUST NOT be passed through
-        assert!(!should_passthrough_rca_caller(base, base + 0x16D_773A));
-        assert!(!should_passthrough_rca_caller(base, base + 0x37D_1BFC));
-        assert!(!should_passthrough_rca_caller(base, base - 16));
+
+        // XGP sites match under XGP profile and MUST NOT match under Steam profile
+        for rva in xgp_sites {
+            assert!(
+                should_passthrough_rca_caller(&XGP_27_2_0, base, base + rva),
+                "expected XGP passthrough for RVA {rva:#x}"
+            );
+            assert!(
+                !should_passthrough_rca_caller(&STEAM_27_2_0, base, base + rva),
+                "XGP RVA {rva:#x} must NOT match under Steam profile"
+            );
+        }
+
+        // UI/IGE RCA preview & monthly growth cap MUST NOT be passed through in either build
+        for rva in [0x16D_773A, 0x37D_1BFC, 0x37D_1C36] {
+            assert!(!should_passthrough_rca_caller(&STEAM_27_2_0, base, base + rva));
+        }
+        for rva in [0x158_AAC6, 0x344_A54B, 0x344_A591] {
+            assert!(!should_passthrough_rca_caller(&XGP_27_2_0, base, base + rva));
+        }
+        assert!(!should_passthrough_rca_caller(&STEAM_27_2_0, base, base - 16));
+        assert!(!should_passthrough_rca_caller(&XGP_27_2_0, base, base - 16));
     }
 
     #[cfg(all(windows, target_arch = "x86_64"))]
