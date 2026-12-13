@@ -32,12 +32,29 @@ pub const fn is_cached_best_pos_valid(cached: i8, positions: &[i8; POS_SLOT_COUN
 /// Preserves exact native parity (including `CE-12`: `GK >= 15` returns `0`; all playable positions
 /// `<= 0` returns `-1`; all playable positions `1..=11` returns the first `>= 1` position in
 /// `NATIVE_POS_EVAL_ORDER`, i.e. `0 (GK)` when `GK >= 1`).
+///
+/// Stage-3 verified 0-call skip (`Opt-G2`): when `positions[0] < 15` and **strictly over
+/// `NATIVE_POS_EVAL_ORDER`** (skipping `pos == 1` `SW`) exactly one position has `fam >= 12`,
+/// returns that position immediately with `0` `eval_rca` calls (relying on native `orig_rca >= 0`,
+/// clamped to `1..=200` at `0x1817b2d7e`).
 pub fn resolve_best_pos<F: FnMut(i8) -> i16>(
     positions: &[i8; POS_SLOT_COUNT],
     mut eval_rca: F,
 ) -> i8 {
     if positions[0] >= 15 {
         return 0;
+    }
+
+    let mut eligible_count = 0usize;
+    let mut unique_pos = -1i8;
+    for &pos in &NATIVE_POS_EVAL_ORDER {
+        if positions[pos as usize] >= 12 {
+            eligible_count += 1;
+            unique_pos = pos;
+        }
+    }
+    if eligible_count == 1 {
+        return unique_pos;
     }
 
     let mut best_pos: i8 = -1;
@@ -267,7 +284,7 @@ mod tests {
         );
         assert_eq!(calls, 0);
 
-        // 2. Single playable pos >= 12 evaluates once in baseline equivalence mode (skip deferred to Opt-G2)
+        // 2. Single playable pos >= 12 (Opt-G2 Stage-3 verified 0-call skip)
         let mut single_st = [1i8; POS_SLOT_COUNT];
         single_st[12] = 20;
         single_st[1] = 20; // SW ignored!
@@ -279,7 +296,7 @@ mod tests {
             }),
             12
         );
-        assert_eq!(calls, 1);
+        assert_eq!(calls, 0);
 
         // 3. Stage-3 SW trap: SW=20, ST=11, others=1 MUST return 0 (GK), NEVER 1 (SW)!
         let mut sw_trap = [1i8; POS_SLOT_COUNT];
