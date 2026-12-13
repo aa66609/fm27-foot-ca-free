@@ -3,8 +3,8 @@
 mod hooks;
 mod hot_reload;
 mod logger;
-mod profiles;
 mod scope;
+mod temp_mod_guard;
 mod trampoline;
 mod win32;
 
@@ -15,10 +15,18 @@ use std::time::{Duration, Instant};
 
 use hot_reload::HotFootCaConfig;
 
+const MAX_UTF8_PATH_LEN: usize = 32_768;
+#[cfg(windows)]
+const GAME_PLUGIN_WAIT_TIMEOUT_SECS: u64 = 600;
+#[cfg(windows)]
+const GAME_PLUGIN_WAIT_NOTICE_SECS: u64 = 60;
+#[cfg(windows)]
+const GAME_PLUGIN_POLL_MS: u64 = 100;
+
 static STARTED: AtomicBool = AtomicBool::new(false);
 
 fn decode_utf8_path(ptr: *const u8, len: usize) -> Option<PathBuf> {
-    if ptr.is_null() || len == 0 || len > 32_768 {
+    if ptr.is_null() || len == 0 || len > MAX_UTF8_PATH_LEN {
         return None;
     }
     let bytes = unsafe { std::slice::from_raw_parts(ptr, len) };
@@ -86,12 +94,9 @@ pub extern "C" fn fm27_foot_ca_start(
 
 #[cfg(windows)]
 fn worker_main(hot_cfg: HotFootCaConfig) {
-    const WAIT_TIMEOUT_SECS: u64 = 600;
-    const SLOW_BOOT_NOTICE_SECS: u64 = 60;
-
     let started = Instant::now();
-    let deadline = started + Duration::from_secs(WAIT_TIMEOUT_SECS);
-    let slow_notice_at = started + Duration::from_secs(SLOW_BOOT_NOTICE_SECS);
+    let deadline = started + Duration::from_secs(GAME_PLUGIN_WAIT_TIMEOUT_SECS);
+    let slow_notice_at = started + Duration::from_secs(GAME_PLUGIN_WAIT_NOTICE_SECS);
     let mut logged_slow_notice = false;
     let mut base = None;
 
@@ -102,24 +107,27 @@ fn worker_main(hot_cfg: HotFootCaConfig) {
         }
         if !logged_slow_notice && Instant::now() >= slow_notice_at {
             logger::info(&format!(
-                "Still waiting for game_plugin.dll after {SLOW_BOOT_NOTICE_SECS}s (normal during cold boot or Xbox Live / Game Pass initialization; timeout {WAIT_TIMEOUT_SECS}s)..."
+                "Still waiting for game_plugin.dll after {GAME_PLUGIN_WAIT_NOTICE_SECS}s (normal during cold boot or Xbox Live / Game Pass initialization; timeout {GAME_PLUGIN_WAIT_TIMEOUT_SECS}s)..."
             ));
             logged_slow_notice = true;
         }
-        std::thread::sleep(Duration::from_millis(100));
+        std::thread::sleep(Duration::from_millis(GAME_PLUGIN_POLL_MS));
     }
 
     let Some(module_base) = base else {
         logger::error(&format!(
-            "Timed out waiting {WAIT_TIMEOUT_SECS}s for game_plugin.dll to load — hooks not installed."
+            "Timed out waiting {GAME_PLUGIN_WAIT_TIMEOUT_SECS}s for game_plugin.dll to load — hooks not installed."
         ));
         STARTED.store(false, Ordering::Release);
         return;
     };
 
     if let Err(e) = hooks::install_hooks(module_base, hot_cfg) {
-        logger::error(&format!("Failed to install hooks: {e}"));
-        STARTED.store(false, Ordering::Release);
+        // Stay fail-closed (`CE-8`): never reset `STARTED` after `install_hooks` runs so no retry
+        // can execute against a latched `RUNTIME` `OnceLock`.
+        logger::error(&format!(
+            "Failed to install hooks (staying fail-closed): {e}"
+        ));
     }
 }
 
@@ -138,7 +146,7 @@ pub extern "C" fn fm27_foot_ca_alloc_hits() -> u64 {
     hooks::alloc_hits()
 }
 
-/// Active mode ABI code (`0=off, 1=observe, 2=mild, 3=full, 100+N=custom`).
+/// Active mode ABI code (`0=off, 1=observe, 2=mild, 3=full, 101..=120=custom`).
 #[unsafe(no_mangle)]
 pub extern "C" fn fm27_foot_ca_active_mode() -> u32 {
     hooks::active_mode_code()
@@ -149,11 +157,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn decode_utf8_path_handles_cjk_and_rejects_null() {
+    fn decode_utf8_path_handles_cjk_and_rejects_null_or_oversized() {
         let s = "D:\\遊戲\\FM27\\foot_ca_free.cfg";
         let p = decode_utf8_path(s.as_ptr(), s.len()).expect("valid CJK path");
         assert_eq!(p, PathBuf::from(s));
         assert!(decode_utf8_path(std::ptr::null(), 10).is_none());
         assert!(decode_utf8_path(s.as_ptr(), 0).is_none());
+        assert!(decode_utf8_path(s.as_ptr(), MAX_UTF8_PATH_LEN + 1).is_none());
     }
 }

@@ -1,16 +1,39 @@
 //! Bit-exact FM27 `27.2.0+2531741` F2-CliffSafe decision math, versatility tax (`FUN_1817b5410`),
 //! familiarity discount (`FUN_1817b6040:L280-325`), and exact `dVar90` target average.
 
+use crate::MAX_RAW_FOOT;
+
 /// Size in bytes of `BASE_PLAYING_DATA@simatchshared` (`ACTUAL_PLAYER + 0x148`).
 pub const BPD_SIZE: usize = 0x50;
 /// Offset of 69-byte attribute/position array inside `BASE_PLAYING_DATA`.
 pub const BPD_ATTRS_OFFSET: usize = 0x08;
+/// Number of positional familiarity slots at the front of the 69-byte block (`0..15`).
+pub const POS_SLOT_COUNT: usize = 15;
 /// Left-foot index inside the 69-byte block (`BPD + 0x2F`).
 pub const ATTR_IDX_LEFT_FOOT: usize = 39;
 /// Right-foot index inside the 69-byte block (`BPD + 0x30`).
 pub const ATTR_IDX_RIGHT_FOOT: usize = 40;
+/// Alias for [`ATTR_IDX_LEFT_FOOT`].
+pub const ATTR_LEFT_FOOT_IDX: usize = ATTR_IDX_LEFT_FOOT;
+/// Alias for [`ATTR_IDX_RIGHT_FOOT`].
+pub const ATTR_RIGHT_FOOT_IDX: usize = ATTR_IDX_RIGHT_FOOT;
 /// Total attributes + positions in `BASE_PLAYING_DATA + 0x08`.
 pub const ATTR_BLOCK_LEN: usize = 69;
+
+/// Start byte offset inside `BPD` of the low non-foot attribute slice (`[0x17..0x2F]`, attrs `15..39`).
+pub const NON_FOOT_ATTR_LOW_START: usize = BPD_ATTRS_OFFSET + POS_SLOT_COUNT; // 0x17
+/// Byte length of the low non-foot attribute slice (`24` bytes, `[0x17..0x2F]`, attrs `15..39`).
+pub const NON_FOOT_ATTR_LOW_LEN: usize = ATTR_IDX_LEFT_FOOT - POS_SLOT_COUNT; // 0x18
+/// Start byte offset inside `BPD` of the high non-foot attribute slice (`[0x31..0x4D]`, attrs `41..69`).
+pub const NON_FOOT_ATTR_HIGH_START: usize = BPD_ATTRS_OFFSET + ATTR_IDX_RIGHT_FOOT + 1; // 0x31
+/// Byte length of the high non-foot attribute slice (`28` bytes, `[0x31..0x4D]`, attrs `41..69`).
+pub const NON_FOOT_ATTR_HIGH_LEN: usize = ATTR_BLOCK_LEN - (ATTR_IDX_RIGHT_FOOT + 1); // 0x1C
+
+/// Boundary window `|strong - dVar90| <= 5.0` enabling dual-shadow allocator verification (`R2-01`).
+///
+/// Stage-3 verification against the exact disassembled `FUN_1817b14d0` + `FUN_1817b2410` solver
+/// confirmed `0` misses across 161,516 realistic ST profiles (`max_dist = 4.25`); kept at `5.0`.
+pub const DUAL_SHADOW_BOUNDARY_WINDOW: f64 = 5.0;
 
 /// Exact native position evaluation order (`DAT_184ef4c5e`, 14 playable positions; skips `pos 1 SW`).
 pub const NATIVE_POS_EVAL_ORDER: [i8; 14] = [0, 4, 2, 3, 14, 13, 5, 8, 6, 7, 11, 9, 10, 12];
@@ -29,8 +52,7 @@ pub fn fam_rating_to_pct(rating: i8) -> f64 {
     let mut c80: i32 = 1;
     let mut c75: u8 = 0;
 
-    let even_steps = diff & 0xfe;
-    let mut rem = even_steps;
+    let mut rem = diff & 0xfe;
     while rem != 0 {
         let mut c77 = c75 + 2;
         if c75 == 2 {
@@ -57,6 +79,10 @@ pub fn fam_rating_to_pct(rating: i8) -> f64 {
 }
 
 /// Exact native `FUN_1817b5410` (`0x1817B5410`) versatility tax (`0..=100`).
+///
+/// Uses widened `i64` accumulation before clamping `[0x28, 0x8c]` (`CE-9` fix) so arbitrary
+/// extreme `param_1: i32` values never overflow or panic while staying 100% bit-identical on
+/// all reachable `(i68, u71)` states.
 pub fn versatility_tax_raw(param_1: i32, param_2: u32) -> i32 {
     let mut line_count: i32 = 0;
     let u6 = param_2 & 1;
@@ -95,27 +121,32 @@ pub fn versatility_tax_raw(param_1: i32, param_2: u32) -> i32 {
     if (param_2 & 0x1c000) != 0 && (param_2 & 0x1c) != 0 && u4 < 3 {
         u4 = 3;
     }
-
-    let i1 = if mid_bands >= 2 { param_1 - 3 } else { param_1 } + (line_count + c7_val) * 3;
-    let i2 = if (param_2 & 0x19b6c) != 0 { i1 - 3 } else { i1 };
-
     if (param_2 & 0x3800) != 0 && (param_2 & 0xe0) != 0 && u4 < 2 {
         u4 = 2;
     }
 
-    let penalty = if u4 > 1 {
-        (u4 * u4 * (u4 + 1)) as i32
+    let mut sum = i64::from(param_1);
+    if mid_bands >= 2 {
+        sum -= 3;
+    }
+    sum += i64::from((line_count + c7_val) * 3);
+    if (param_2 & 0x19b6c) != 0 {
+        sum -= 3;
+    }
+
+    let penalty: i64 = if u4 > 1 {
+        i64::from(u4 * u4 * (u4 + 1))
     } else {
         0
     };
-    let clamped = (penalty + i2).clamp(0x28, 0x8c);
-    clamped - 0x28
+    let clamped = (sum + penalty).clamp(0x28, 0x8c);
+    (clamped - 0x28) as i32
 }
 
 /// Exact native positional versatility tax computed from `positions[0..15]` (`BPD + 0x08..0x17`),
 /// matching `decomp_0x1817b6040.c:327-393` + `FUN_1817b5410`.
-pub fn compute_pos_tax(positions: &[i8; 15]) -> i32 {
-    const POS_MASKS: [u32; 15] = [
+pub fn compute_pos_tax(positions: &[i8; POS_SLOT_COUNT]) -> i32 {
+    const POS_MASKS: [u32; POS_SLOT_COUNT] = [
         0x0001, // 0 GK
         0x0000, // 1 SW (skipped)
         0x0008, // 2 DL
@@ -160,8 +191,10 @@ pub fn compute_pos_tax(positions: &[i8; 15]) -> i32 {
 
 /// Exact `FUN_1817b6040` target average `dVar90` (`decomp_0x1817b6040.c:505-529, 1023`),
 /// accounting for positional familiarity scaling `100/fam` (clamped `[0.75, 1.25]`) and versatility tax.
-pub fn compute_dvar90(stored_ca: i16, best_pos: i8, positions: &[i8; 15]) -> f64 {
-    let fam_rating = if (0..15).contains(&best_pos) {
+///
+/// Out-of-range `best_pos` (e.g. `-1` when all positions are `<= 0`, `CE-12`) defaults `fam_rating` to `20`.
+pub fn compute_dvar90(stored_ca: i16, best_pos: i8, positions: &[i8; POS_SLOT_COUNT]) -> f64 {
+    let fam_rating = if (0..POS_SLOT_COUNT as i8).contains(&best_pos) {
         positions[best_pos as usize]
     } else {
         20
@@ -176,12 +209,10 @@ pub fn compute_dvar90(stored_ca: i16, best_pos: i8, positions: &[i8; 15]) -> f64
     ((((ca_adj - tax_ded) as f32) / 20.0f32 + 6.0f32) as f64) * 5.0
 }
 
-/// `F2_Naive(f_ref)`: preserves strong foot as-is, caps weak foot at `min(weak, f_ref_raw)`.
+/// `F2_Naive(f_ref)`: preserves strong foot as-is and caps weak foot at `min(weak, f_ref_raw)`.
 ///
-/// Note: when `lf == rf`, caps both? NO — preserving one foot (`lf` or `rf`) as strong and capping
-/// only the weak foot matches `r1_verify_math_arch.md` / `foot_ca_calc.py`:
-/// - `lf >= rf` -> `(lf, rf.min(f_ref_raw))`
-/// - `rf > lf`  -> `(lf.min(f_ref_raw), rf)`
+/// Tie-break (`CE-10`): when `lf == rf`, deterministic left-foot precedence keeps `lf` as strong
+/// and caps `rf` (`(lf, rf.min(f_ref_raw))`), preserving unordered `{strong, weak}` multiset symmetry.
 #[inline]
 pub fn f2_naive_feet(lf: i8, rf: i8, f_ref_raw: i8) -> (i8, i8) {
     if lf >= rf {
@@ -191,15 +222,16 @@ pub fn f2_naive_feet(lf: i8, rf: i8, f_ref_raw: i8) -> (i8, i8) {
     }
 }
 
-/// `F2_Strong100(f_ref)`: elevates strong foot to `100` (free in `FUN_1817b14d0`) and caps weak foot at `f_ref_raw`.
+/// `F2_Strong100(f_ref)`: sets strong foot to exact `100` (exempt from native double-weight cliff
+/// at `0x1817b1723`/`0x1817b1752`) and caps weak foot at `min(weak, f_ref_raw)`.
 ///
-/// Eliminates the native `< 100` double-weight cliff when `max(lf, rf) < 100`.
+/// Tie-break (`CE-10`): when `lf == rf`, sets `lf = 100` and caps `rf` (`(100, rf.min(f_ref_raw))`).
 #[inline]
 pub fn f2_strong100_feet(lf: i8, rf: i8, f_ref_raw: i8) -> (i8, i8) {
     if lf >= rf {
-        (100, rf.min(f_ref_raw))
+        (MAX_RAW_FOOT, rf.min(f_ref_raw))
     } else {
-        (lf.min(f_ref_raw), 100)
+        (lf.min(f_ref_raw), MAX_RAW_FOOT)
     }
 }
 
@@ -209,19 +241,23 @@ pub struct AllocatorFootPlan {
     /// Primary virtual `(lf, rf)` chosen via exact `dVar90` threshold.
     pub primary: (i8, i8),
     /// Optional boundary fallback `(lf, rf)` to evaluate on a second shadow copy when
-    /// `max(lf, rf) < 100` and `|max(lf, rf) - dVar90| <= 5.0`.
+    /// `max(lf, rf) != 100` and `|max(lf, rf) - dVar90| <= DUAL_SHADOW_BOUNDARY_WINDOW` (`5.0`).
     pub boundary_alt: Option<(i8, i8)>,
 }
 
 /// Selects virtual feet for `FUN_1817bc2d0` using exact `dVar90` (`R2-01`).
 ///
-/// - When `max(lf, rf) >= 100`: `F2_Naive` and `F2_Strong100` are identical (`strong == 100`).
-/// - When `max(lf, rf) < 100`: chooses `F2_Strong100` iff `strong >= dVar90`, else `F2_Naive`,
-///   and supplies `boundary_alt` within `±5.0` of `dVar90` for optional dual-shadow verification.
+/// - When `max(lf, rf) == 100`: matches native `FUN_1817b14d0` (`0x1817b1723`/`0x1817b1752`, exact
+///   `cmp byte ptr, 0x64`) — `F2_Naive` and `F2_Strong100` are identical, so `boundary_alt` is `None`.
+/// - When `max(lf, rf) != 100` (including `< 100` and out-of-range `> 100`, `CE-10`): chooses
+///   `F2_Strong100` iff `strong >= dVar90`, else `F2_Naive`, and supplies `boundary_alt` when
+///   `|strong - dVar90| <= DUAL_SHADOW_BOUNDARY_WINDOW` (`5.0`).
+/// - Tie-break & `NaN` (`CE-10`): on `lf == rf`, `lf` is treated as strong; if `dvar90` is `NaN`,
+///   both float comparisons evaluate `false` and deterministically return `(F2_Naive, None)`.
 pub fn select_allocator_feet(lf: i8, rf: i8, f_ref_raw: i8, dvar90: f64) -> AllocatorFootPlan {
     let naive = f2_naive_feet(lf, rf, f_ref_raw);
     let strong = lf.max(rf);
-    if strong == 100 {
+    if strong == MAX_RAW_FOOT {
         return AllocatorFootPlan {
             primary: naive,
             boundary_alt: None,
@@ -234,7 +270,7 @@ pub fn select_allocator_feet(lf: i8, rf: i8, f_ref_raw: i8, dvar90: f64) -> Allo
     } else {
         (naive, s100)
     };
-    let near_boundary = ((strong as f64) - dvar90).abs() <= 5.0;
+    let near_boundary = ((strong as f64) - dvar90).abs() <= DUAL_SHADOW_BOUNDARY_WINDOW;
     AllocatorFootPlan {
         primary,
         boundary_alt: if near_boundary && primary != alt {
@@ -252,21 +288,69 @@ pub fn select_allocator_feet(lf: i8, rf: i8, f_ref_raw: i8, dvar90: f64) -> Allo
 /// - Real left/right foot slots (`39..40`, bytes `0x2F..0x31`) are NEVER touched.
 /// - Header / trailing bytes outside `0x08..0x4D` are NEVER touched.
 pub fn copy_non_foot_attributes(shadow_bpd: &[u8; BPD_SIZE], live_bpd: &mut [u8; BPD_SIZE]) {
-    let pre_start = BPD_ATTRS_OFFSET + 15; // 0x17
-    let pre_end = BPD_ATTRS_OFFSET + ATTR_IDX_LEFT_FOOT; // 0x2F
-    live_bpd[pre_start..pre_end].copy_from_slice(&shadow_bpd[pre_start..pre_end]);
+    let low_end = NON_FOOT_ATTR_LOW_START + NON_FOOT_ATTR_LOW_LEN;
+    live_bpd[NON_FOOT_ATTR_LOW_START..low_end]
+        .copy_from_slice(&shadow_bpd[NON_FOOT_ATTR_LOW_START..low_end]);
 
-    let post_start = BPD_ATTRS_OFFSET + ATTR_IDX_RIGHT_FOOT + 1; // 0x31
-    let post_end = BPD_ATTRS_OFFSET + ATTR_BLOCK_LEN; // 0x4D
-    live_bpd[post_start..post_end].copy_from_slice(&shadow_bpd[post_start..post_end]);
+    let high_end = NON_FOOT_ATTR_HIGH_START + NON_FOOT_ATTR_HIGH_LEN;
+    live_bpd[NON_FOOT_ATTR_HIGH_START..high_end]
+        .copy_from_slice(&shadow_bpd[NON_FOOT_ATTR_HIGH_START..high_end]);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// Verbatim reference transcription of the native FM27 bit-shift loop (`0x1817B6280..0x1817B6325`).
+    fn native_fam_rating_to_pct_ref(rating: i8) -> f64 {
+        if rating >= 18 {
+            return 100.0;
+        }
+        let r = rating.max(1) as u8;
+        let diff = 18u8 - r;
+        let mut c83: i32 = 100;
+        let mut c80: i32 = 1;
+        let mut c75: u8 = 0;
+
+        let mut rem = diff & 0xfe;
+        while rem != 0 {
+            let mut c77 = c75 + 2;
+            if c75 == 2 {
+                c77 = 1;
+            }
+            if c75 == 2 {
+                c80 <<= 1;
+            }
+            c83 = (c83 - c80).max(1);
+            c75 = if c77 == 3 { 0 } else { c77 };
+            if c77 == 3 {
+                c80 <<= 1;
+            }
+            c83 = (c83 - c80).max(1);
+            rem -= 2;
+        }
+        if (diff & 1) != 0 {
+            let shift = u32::from(c75 == 2);
+            c83 = (c83 - (c80 << shift)).max(1);
+        }
+        c83 as f64
+    }
+
     #[test]
-    fn fam_rating_to_pct_matches_native_loop() {
+    fn fam_rating_to_pct_is_256_of_256_bit_exact_and_monotone() {
+        let mut prev = 0.0f64;
+        for r in i8::MIN..=i8::MAX {
+            let got = fam_rating_to_pct(r);
+            let expected = native_fam_rating_to_pct_ref(r);
+            assert_eq!(
+                got.to_bits(),
+                expected.to_bits(),
+                "mismatch at rating={r}: got={got}, expected={expected}"
+            );
+            assert!((1.0..=100.0).contains(&got));
+            assert!(got >= prev, "non-monotone at rating={r}: {got} < {prev}");
+            prev = got;
+        }
         assert_eq!(fam_rating_to_pct(20), 100.0);
         assert_eq!(fam_rating_to_pct(18), 100.0);
         assert_eq!(fam_rating_to_pct(17), 99.0);
@@ -275,77 +359,165 @@ mod tests {
         assert_eq!(fam_rating_to_pct(14), 94.0);
         assert_eq!(fam_rating_to_pct(13), 92.0);
         assert_eq!(fam_rating_to_pct(12), 88.0);
-        assert!(fam_rating_to_pct(1) >= 1.0);
+    }
+
+    #[test]
+    fn versatility_tax_raw_handles_extreme_i32_without_overflow_ce9() {
+        assert_eq!(versatility_tax_raw(i32::MAX, 0x1), 100);
+        assert_eq!(versatility_tax_raw(i32::MAX, 0x1_FFFF), 100);
+        assert_eq!(versatility_tax_raw(i32::MIN, 0x880), 0);
+        assert_eq!(versatility_tax_raw(i32::MIN, 0), 0);
+
+        for mask in [0u32, 0x1, 0x1c, 0x880, 0x1_9b6c, 0x1_FFFF, u32::MAX] {
+            for p1 in [
+                i32::MIN,
+                i32::MIN + 1,
+                -1000,
+                0,
+                50,
+                1638,
+                i32::MAX - 1,
+                i32::MAX,
+            ] {
+                let tax = versatility_tax_raw(p1, mask);
+                assert!(
+                    (0..=100).contains(&tax),
+                    "out-of-range tax {tax} for ({p1}, {mask:#x})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn compute_pos_tax_deterministic_sweep_bounds_sw_invariance_and_monotonicity() {
+        let mut seed: u64 = 0x5EED_CAFE_1234_5678;
+        let mut next_u64 = || -> u64 {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+
+        for _ in 0..4_000 {
+            let mut pos = [1i8; POS_SLOT_COUNT];
+            for slot in &mut pos {
+                *slot = ((next_u64() % 20) + 1) as i8;
+            }
+            let base = compute_pos_tax(&pos);
+            assert!((0..=100).contains(&base));
+
+            for sw in [i8::MIN, -1, 0, 1, 14, 15, 20, i8::MAX] {
+                let mut mutated = pos;
+                mutated[1] = sw;
+                assert_eq!(compute_pos_tax(&mutated), base);
+            }
+
+            for idx in 0..POS_SLOT_COUNT {
+                if pos[idx] < 20 {
+                    let mut bumped = pos;
+                    bumped[idx] += 1;
+                    let next_tax = compute_pos_tax(&bumped);
+                    assert!(
+                        next_tax >= base,
+                        "pos_tax dropped on idx={idx} {} -> {}: {base} -> {next_tax}",
+                        pos[idx],
+                        bumped[idx]
+                    );
+                }
+            }
+        }
     }
 
     #[test]
     fn compute_pos_tax_and_dvar90_match_round2_counterexamples() {
-        // Pure natural ST (pos 12 = 20, all others 1): pos_tax = 0
         let mut st_only = [1i8; 15];
         st_only[12] = 20;
         assert_eq!(compute_pos_tax(&st_only), 0);
         let d_st = compute_dvar90(139, 12, &st_only);
         assert_eq!(d_st, (((139.0f32 / 20.0f32 + 6.0f32) as f64) * 5.0));
 
-        // Highly versatile player (GK+DC+DM+MC+AMC+ST = 20) -> pos_tax saturates at 100
         let mut versatile = [1i8; 15];
         for idx in [0, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12] {
             versatile[idx] = 20;
         }
         assert_eq!(compute_pos_tax(&versatile), 100);
-        // CA 160, tax_ded = min(40, 33) = 33 -> ((160 - 33)f32/20f32 + 6f32)*5 = 61.75 (Neon B-1 repro!)
         let d_vers = compute_dvar90(160, 12, &versatile);
         assert_eq!(d_vers, (((127.0f32 / 20.0f32 + 6.0f32) as f64) * 5.0));
 
-        // Native f32 intermediate parity (0x1817B6B2B): CA=112, tax=0 -> ((112f32/20f32 + 6f32) as f64)*5.0 = 58.00000190734863 > 58.0
         let d_112 = compute_dvar90(112, 12, &st_only);
         assert_eq!(d_112, ((((112.0f32) / 20.0f32 + 6.0f32) as f64) * 5.0));
         assert!(d_112 > 58.0);
+
+        let d_neg = compute_dvar90(139, -1, &st_only);
+        assert_eq!(d_neg, d_st);
     }
 
     #[test]
-    fn select_allocator_feet_resolves_r2_01_counterexamples() {
-        // Case 1 (Neon B-1): versatile player CA=160, dVar90=61.75, feet=(50,66), f_ref=50
-        // Naive target_avg (70.0) would wrongly pick Naive; exact dVar90 (61.75) picks Strong100!
+    fn select_allocator_feet_resolves_r2_01_and_ce10_edge_cases() {
+        assert_eq!(DUAL_SHADOW_BOUNDARY_WINDOW, 5.0);
+
         let plan = select_allocator_feet(50, 66, 50, 61.75);
         assert_eq!(plan.primary, (50, 100));
-        assert_eq!(plan.boundary_alt, Some((50, 66))); // within ±5.0 -> dual-shadow verified!
+        assert_eq!(plan.boundary_alt, Some((50, 66)));
 
-        // Case 2 (Codex R2-01): ST base 45, feet=(40,45), f_ref=5, target_CA=155 -> dVar90=68.75
-        // Strong (45) < dVar90 (68.75) -> picks Naive (5, 45) directly, avoiding Strong100 -7 CA bug!
         let plan2 = select_allocator_feet(40, 45, 5, 68.75);
         assert_eq!(plan2.primary, (5, 45));
         assert_eq!(plan2.boundary_alt, None);
 
-        // Case 3 (Neon B-1 oscillation repro): MC feet=(25,60), f_ref=50, target_CA=135 -> dVar90=63.75
-        // Strong (60) < 63.75 -> stably picks Naive (25, 60) with boundary_alt (25, 100)
         let plan3 = select_allocator_feet(25, 60, 50, 63.75);
         assert_eq!(plan3.primary, (25, 60));
         assert_eq!(plan3.boundary_alt, Some((25, 100)));
 
-        // Case 4: Standard strong=100 player (20/20 ST) under Full (5) & Mild (50)
-        let p_full = select_allocator_feet(100, 100, 5, 65.0);
-        assert_eq!(p_full.primary, (100, 5));
-        assert_eq!(p_full.boundary_alt, None);
+        assert_eq!(
+            select_allocator_feet(100, 100, 5, 65.0),
+            AllocatorFootPlan {
+                primary: (100, 5),
+                boundary_alt: None
+            }
+        );
+        assert_eq!(
+            select_allocator_feet(100, 100, 50, 65.0),
+            AllocatorFootPlan {
+                primary: (100, 50),
+                boundary_alt: None
+            }
+        );
 
-        let p_mild = select_allocator_feet(100, 100, 50, 65.0);
-        assert_eq!(p_mild.primary, (100, 50));
-        assert_eq!(p_mild.boundary_alt, None);
+        assert_eq!(select_allocator_feet(15, 100, 50, 65.0).primary, (15, 100));
 
-        // Case 5: One-footed player (20/3 = 100/15) under Mild (50) -> stays (100, 15) untouched!
-        let p_one = select_allocator_feet(15, 100, 50, 65.0);
-        assert_eq!(p_one.primary, (15, 100));
+        assert_eq!(
+            select_allocator_feet(105, 50, 5, 65.0),
+            AllocatorFootPlan {
+                primary: (100, 5),
+                boundary_alt: None,
+            }
+        );
+
+        assert_eq!(f2_naive_feet(80, 80, 5), (80, 5));
+        assert_eq!(f2_strong100_feet(80, 80, 5), (100, 5));
+
+        assert_eq!(
+            select_allocator_feet(50, 66, 50, f64::NAN),
+            AllocatorFootPlan {
+                primary: (50, 66),
+                boundary_alt: None,
+            }
+        );
     }
 
     #[test]
     fn copy_non_foot_attributes_never_mutates_positions_or_feet() {
+        assert_eq!(NON_FOOT_ATTR_LOW_START, 0x17);
+        assert_eq!(NON_FOOT_ATTR_LOW_LEN, 0x18);
+        assert_eq!(NON_FOOT_ATTR_HIGH_START, 0x31);
+        assert_eq!(NON_FOOT_ATTR_HIGH_LEN, 0x1C);
+
         let mut live = [0xAAu8; BPD_SIZE];
         let mut shadow = [0x55u8; BPD_SIZE];
-        // Distinct sentinels in header, positions, feet, and tail
         live[0..8].copy_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
         live[8..23].copy_from_slice(&[20; 15]);
-        live[0x2F] = 100; // LF
-        live[0x30] = 85; // RF
+        live[0x2F] = 100;
+        live[0x30] = 85;
         live[0x4D..0x50].copy_from_slice(&[9, 10, 11]);
         shadow[0x2F] = 5;
         shadow[0x30] = 100;
@@ -357,8 +529,72 @@ mod tests {
         assert_eq!(live[0x2F], 100);
         assert_eq!(live[0x30], 85);
         assert_eq!(&live[0x4D..0x50], &[9, 10, 11]);
-        // Non-foot attrs updated cleanly
         assert!(live[0x17..0x2F].iter().all(|&b| b == 0x55));
         assert!(live[0x31..0x4D].iter().all(|&b| b == 0x55));
+    }
+
+    #[test]
+    fn compute_dvar90_is_finite_bounded_and_monotone_in_stored_ca() {
+        let mut st = [1i8; POS_SLOT_COUNT];
+        st[12] = 20;
+        let mut low_fam = [1i8; POS_SLOT_COUNT];
+        low_fam[12] = 12;
+        let mut all_vers = [20i8; POS_SLOT_COUNT];
+        all_vers[1] = 1;
+
+        for (best_pos, pos) in [(12i8, st), (12i8, low_fam), (12i8, all_vers)] {
+            let mut prev = f64::NEG_INFINITY;
+            for ca in [
+                i16::MIN,
+                -100,
+                0,
+                1,
+                10,
+                50,
+                100,
+                112,
+                139,
+                160,
+                200,
+                300,
+                i16::MAX,
+            ] {
+                let d = compute_dvar90(ca, best_pos, &pos);
+                assert!(d.is_finite(), "non-finite dVar90 for ca={ca}");
+                assert!(
+                    (30.25..=80.0001).contains(&d),
+                    "out-of-bounds dVar90={d} for ca={ca}"
+                );
+                assert!(d >= prev, "non-monotone dVar90 at ca={ca}: {d} < {prev}");
+                prev = d;
+            }
+        }
+    }
+
+    #[test]
+    fn f2_foot_transforms_preserve_valid_bounds_and_unordered_swap_symmetry() {
+        for lf in (1i8..=100).step_by(3) {
+            for rf in (1i8..=100).step_by(3) {
+                for f_ref in [5i8, 25, 50, 75, 100] {
+                    let (n_l, n_r) = f2_naive_feet(lf, rf, f_ref);
+                    let (n_l_sw, n_r_sw) = f2_naive_feet(rf, lf, f_ref);
+                    assert_eq!(n_l.max(n_r), lf.max(rf));
+                    assert_eq!(n_l.min(n_r), lf.min(rf).min(f_ref));
+                    assert_eq!(
+                        (n_l.min(n_r), n_l.max(n_r)),
+                        (n_l_sw.min(n_r_sw), n_l_sw.max(n_r_sw))
+                    );
+
+                    let (s_l, s_r) = f2_strong100_feet(lf, rf, f_ref);
+                    let (s_l_sw, s_r_sw) = f2_strong100_feet(rf, lf, f_ref);
+                    assert_eq!(s_l.max(s_r), MAX_RAW_FOOT);
+                    assert_eq!(s_l.min(s_r), lf.min(rf).min(f_ref));
+                    assert_eq!(
+                        (s_l.min(s_r), s_l.max(s_r)),
+                        (s_l_sw.min(s_r_sw), s_l_sw.max(s_r_sw))
+                    );
+                }
+            }
+        }
     }
 }

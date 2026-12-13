@@ -1,21 +1,37 @@
 //! Hardcoded reference-oracle regression tests (`F-05` mutation killers) and stateless/metamorphic
 //! property tests for `fm27_foot_ca_core`.
+//!
+//! Covers bugfix genealogy & counterexamples: `R2-01..R2-11`, `G-01..G-30`, `B3`, `A6`, `M1`/`M3`/`M4`,
+//! `CE-1`, `CE-4`, `CE-6`, `CE-9`, `CE-10`, `CE-12`, and `F-05`.
 
 use std::collections::HashSet;
 
 use fm27_foot_ca_core::math::{
     ATTR_BLOCK_LEN, ATTR_IDX_LEFT_FOOT, ATTR_IDX_RIGHT_FOOT, AllocatorFootPlan, BPD_ATTRS_OFFSET,
-    BPD_SIZE, NATIVE_POS_EVAL_ORDER, compute_dvar90, compute_pos_tax, copy_non_foot_attributes,
-    f2_naive_feet, f2_strong100_feet, fam_rating_to_pct, select_allocator_feet,
-    versatility_tax_raw,
+    BPD_SIZE, DUAL_SHADOW_BOUNDARY_WINDOW, NATIVE_POS_EVAL_ORDER, NON_FOOT_ATTR_HIGH_LEN,
+    NON_FOOT_ATTR_HIGH_START, NON_FOOT_ATTR_LOW_LEN, NON_FOOT_ATTR_LOW_START, POS_SLOT_COUNT,
+    compute_dvar90, compute_pos_tax, copy_non_foot_attributes, f2_naive_feet, f2_strong100_feet,
+    fam_rating_to_pct, select_allocator_feet, versatility_tax_raw,
+};
+use fm27_foot_ca_core::policy::{
+    DUAL_SHADOW_RETRY_ERR_THRESHOLD, TEMP_MOD_MAX_BYTES, TEMP_MOD_MAX_ENTRIES,
+    choose_dual_shadow_candidate, eval_cliff_safe_rca_policy, fnv1a_64, is_cached_best_pos_valid,
+    resolve_best_pos, should_try_alt_shadow,
+};
+use fm27_foot_ca_core::profiles::{
+    PROFILES, STEAM_27_2_0, TRAMPOLINE_PROLOGUE_LEN, XGP_27_2_0, find_build_profile,
+    format_supported_builds, select_profile, should_passthrough_rca_caller,
 };
 use fm27_foot_ca_core::{
-    DEFAULT_FULL_CFG, DEFAULT_MILD_CFG, FootCaConfig, FootCaMode, FootCaScope,
+    DEFAULT_FULL_CFG, DEFAULT_MILD_CFG, FootCaConfig, FootCaMode, FootCaScope, MAX_RAW_FOOT,
+    MAX_WEAK_FOOT_RATING, MIN_WEAK_FOOT_RATING, RAW_FOOT_SCALE, WeakFootCap, format_parse_errors,
+    pack_config, unpack_config,
 };
 use proptest::prelude::*;
 
-/// Hardcoded golden dual-shadow boundary window (NEVER imported from SUT so `= 0.0` mutation dies!).
+/// Hardcoded golden thresholds (NEVER read from SUT constants so mutations ALWAYS fail!).
 const EXPECTED_BOUNDARY_WINDOW: f64 = 5.0;
+const EXPECTED_RETRY_ERR_THRESHOLD: u16 = 1;
 
 fn prop_cfg() -> ProptestConfig {
     ProptestConfig {
@@ -29,15 +45,18 @@ fn prop_cfg() -> ProptestConfig {
 // Reusable Strategies
 // ============================================================================
 
+fn arb_weak_foot_cap() -> impl Strategy<Value = WeakFootCap> {
+    (MIN_WEAK_FOOT_RATING..=MAX_WEAK_FOOT_RATING)
+        .prop_map(|r| WeakFootCap::new(r).expect("1..=20 must construct WeakFootCap"))
+}
+
 fn arb_mode() -> impl Strategy<Value = FootCaMode> {
     prop_oneof![
         1 => Just(FootCaMode::Off),
         1 => Just(FootCaMode::Observe),
         1 => Just(FootCaMode::Full),
         1 => Just(FootCaMode::Mild),
-        4 => (2u8..=20u8)
-            .prop_filter("non-alias custom rating", |&r| r != 10)
-            .prop_map(FootCaMode::Custom),
+        4 => arb_weak_foot_cap().prop_map(FootCaMode::Custom),
     ]
 }
 
@@ -49,24 +68,26 @@ fn arb_config() -> impl Strategy<Value = FootCaConfig> {
     (arb_mode(), arb_scope()).prop_map(|(mode, scope)| FootCaConfig { mode, scope })
 }
 
-fn arb_valid_positions() -> impl Strategy<Value = [i8; 15]> {
+fn arb_valid_positions() -> impl Strategy<Value = [i8; POS_SLOT_COUNT]> {
     prop::array::uniform15(1i8..=20i8)
 }
 
-fn arb_any_positions() -> impl Strategy<Value = [i8; 15]> {
+fn arb_any_positions() -> impl Strategy<Value = [i8; POS_SLOT_COUNT]> {
     prop::array::uniform15(any::<i8>())
 }
 
-fn arb_safe_i32() -> impl Strategy<Value = i32> {
+fn arb_edge_i32() -> impl Strategy<Value = i32> {
     prop_oneof![
-        1 => Just(-100_000),
-        1 => Just(-500),
+        1 => Just(i32::MIN),
+        1 => Just(i32::MIN + 1),
+        1 => Just(-1_000_000),
         1 => Just(0),
         1 => Just(40),
-        1 => Just(60),
         1 => Just(140),
         1 => Just(1638),
-        6 => -100_000i32..=100_000i32,
+        1 => Just(i32::MAX - 1),
+        1 => Just(i32::MAX),
+        6 => any::<i32>(),
     ]
 }
 
@@ -74,6 +95,7 @@ fn arb_edge_i16() -> impl Strategy<Value = i16> {
     prop_oneof![
         1 => Just(i16::MIN),
         1 => Just(-32767),
+        1 => Just(-32568),
         1 => Just(-1),
         1 => Just(0),
         1 => Just(1),
@@ -88,16 +110,16 @@ fn arb_edge_i16() -> impl Strategy<Value = i16> {
     ]
 }
 
-fn arb_bpd() -> impl Strategy<Value = [u8; 0x50]> {
-    prop::collection::vec(any::<u8>(), 0x50).prop_map(|v| {
-        let mut arr = [0u8; 0x50];
+fn arb_bpd() -> impl Strategy<Value = [u8; BPD_SIZE]> {
+    prop::collection::vec(any::<u8>(), BPD_SIZE).prop_map(|v| {
+        let mut arr = [0u8; BPD_SIZE];
         arr.copy_from_slice(&v);
         arr
     })
 }
 
 // ============================================================================
-// Independent Reference Oracles (NEVER call SUT inside oracle!)
+// Independent Reference Oracles (NEVER call SUT functions inside oracle!)
 // ============================================================================
 
 /// Verbatim native `FUN_1817b6040` (`0x1817B6280..0x1817B6325`) bit-shift familiarity loop.
@@ -198,57 +220,87 @@ fn ref_compute_pos_tax(positions: &[i8; 15]) -> i32 {
     ref_versatility_tax_raw(sum, mask_acc)
 }
 
+/// Un-optimized verbatim reference transcription of native `FUN_1817bc2d0` best_pos loop.
+fn ref_native_resolve_best_pos<F: FnMut(i8) -> i16>(
+    positions: &[i8; POS_SLOT_COUNT],
+    mut eval_rca: F,
+) -> i8 {
+    if positions[0] >= 15 {
+        return 0;
+    }
+    let mut best_pos: i8 = -1;
+    let mut best_rca: i16 = 0;
+    let mut best_fam_fallback: i8 = 1;
+    let mut c21: i8 = 1;
+    for &pos in &[0i8, 4, 2, 3, 14, 13, 5, 8, 6, 7, 11, 9, 10, 12] {
+        let fam = positions[pos as usize];
+        let mut c16 = best_fam_fallback;
+        if fam > 11 {
+            let r = eval_rca(pos);
+            if r < best_rca {
+                best_fam_fallback = c21;
+            } else {
+                best_pos = pos;
+                best_fam_fallback = fam;
+            }
+            c21 = best_fam_fallback;
+            if best_rca < r {
+                best_rca = r;
+            }
+            c16 = best_fam_fallback;
+        }
+        if best_pos == -1 {
+            if fam >= best_fam_fallback {
+                c16 = fam;
+                best_pos = pos;
+            }
+            c21 = c16;
+        }
+        best_fam_fallback = c16;
+    }
+    best_pos
+}
+
+fn all_valid_modes() -> Vec<FootCaMode> {
+    let mut modes = vec![
+        FootCaMode::Off,
+        FootCaMode::Observe,
+        FootCaMode::Full,
+        FootCaMode::Mild,
+    ];
+    for r in MIN_WEAK_FOOT_RATING..=MAX_WEAK_FOOT_RATING {
+        modes.push(FootCaMode::Custom(WeakFootCap::new(r).unwrap()));
+    }
+    modes
+}
+
 // ============================================================================
-// 1. Hardcoded Golden & Constant Invariant Oracles (F-05 Mutation Killers)
+// 0. Hardcoded Golden Oracles (F-05 Non-Vacuous Mutation Killers!)
 // ============================================================================
 
 #[test]
-fn golden_core_layout_constants_and_eval_order_are_exact() {
+fn golden_constants_thresholds_and_eval_order_kill_constant_mutations_f05() {
     assert_eq!(BPD_SIZE, 0x50);
     assert_eq!(BPD_ATTRS_OFFSET, 0x08);
+    assert_eq!(POS_SLOT_COUNT, 15);
     assert_eq!(ATTR_BLOCK_LEN, 69);
     assert_eq!(ATTR_IDX_LEFT_FOOT, 39);
     assert_eq!(ATTR_IDX_RIGHT_FOOT, 40);
+    assert_eq!(NON_FOOT_ATTR_LOW_START, 0x17);
+    assert_eq!(NON_FOOT_ATTR_LOW_LEN, 0x18);
+    assert_eq!(NON_FOOT_ATTR_HIGH_START, 0x31);
+    assert_eq!(NON_FOOT_ATTR_HIGH_LEN, 0x1C);
+    assert_eq!(TEMP_MOD_MAX_ENTRIES, 128);
+    assert_eq!(TEMP_MOD_MAX_BYTES, 256);
+    assert_eq!(TRAMPOLINE_PROLOGUE_LEN, 19);
     assert_eq!(
         NATIVE_POS_EVAL_ORDER,
         [0, 4, 2, 3, 14, 13, 5, 8, 6, 7, 11, 9, 10, 12]
     );
     assert!(!NATIVE_POS_EVAL_ORDER.contains(&1));
-}
 
-#[test]
-fn golden_versatility_tax_and_pos_tax_kill_zero_return_mutation() {
-    // Concrete non-zero golden vectors independently derived from FUN_1817b5410:
-    // Single ST (mask=0x4000, sum=10): line=1, c7=0, u4=1, total=10+3-3=10 -> clamped 40 -> 0
-    assert_eq!(versatility_tax_raw(10, 0x4000), 0);
-    // DC + MC + ST (mask=0x4410, sum=30): all center-column -> (0x4410 & 0x19b6c) == 0,
-    // line=3, mid=1, c7=1, u4=3, penalty=36, total=30+12+36=78 -> 78-40=38
-    assert_eq!(versatility_tax_raw(30, 0x4410), 38);
-    // GK + ST (mask=0x4001, sum=20): line=2, mid=0, c7=1, u5=2 -> u4=4, penalty=80, total=20+9+80=109 -> 109-40=69
-    assert_eq!(versatility_tax_raw(20, 0x4001), 69);
-    // Saturated multi-position utility player -> exact 100
-    assert_eq!(versatility_tax_raw(120, 0x7FFD), 100);
-
-    let mut dc_mc_st = [1i8; 15];
-    dc_mc_st[3] = 20;
-    dc_mc_st[7] = 20;
-    dc_mc_st[12] = 20;
-    assert_eq!(compute_pos_tax(&dc_mc_st), 38);
-    assert_eq!(compute_pos_tax(&dc_mc_st), ref_compute_pos_tax(&dc_mc_st));
-
-    let mut gk_st = [1i8; 15];
-    gk_st[0] = 20;
-    gk_st[12] = 20;
-    assert_eq!(compute_pos_tax(&gk_st), 69);
-
-    let mut all_20 = [20i8; 15];
-    all_20[1] = 1;
-    assert_eq!(compute_pos_tax(&all_20), 100);
-}
-
-#[test]
-fn golden_allocator_boundary_window_and_f2_transforms_kill_zero_window_mutation() {
-    // Exact ±5.0 boundary window assertions (kills DUAL_SHADOW_BOUNDARY_WINDOW = 0.0!)
+    // Kills Mutant 2: DUAL_SHADOW_BOUNDARY_WINDOW = 0.0
+    assert_eq!(DUAL_SHADOW_BOUNDARY_WINDOW, EXPECTED_BOUNDARY_WINDOW);
     assert_eq!(
         select_allocator_feet(50, 65, 50, 60.0),
         AllocatorFootPlan {
@@ -278,18 +330,44 @@ fn golden_allocator_boundary_window_and_f2_transforms_kill_zero_window_mutation(
         }
     );
 
-    // Concrete golden F2 transforms & Neon/Codex R2-01 counterexamples
-    assert_eq!(f2_naive_feet(100, 80, 5), (100, 5));
-    assert_eq!(f2_naive_feet(40, 45, 5), (5, 45));
-    assert_eq!(f2_naive_feet(80, 80, 50), (80, 50));
-    assert_eq!(f2_strong100_feet(40, 45, 5), (5, 100));
-    assert_eq!(f2_strong100_feet(80, 80, 50), (100, 50));
+    // Kills Mutant 5: DUAL_SHADOW_RETRY_ERR_THRESHOLD = 999
+    assert_eq!(
+        DUAL_SHADOW_RETRY_ERR_THRESHOLD,
+        EXPECTED_RETRY_ERR_THRESHOLD
+    );
+    assert!(!should_try_alt_shadow(140, 140));
+    assert!(!should_try_alt_shadow(140, 141));
+    assert!(!should_try_alt_shadow(140, 139));
+    assert!(should_try_alt_shadow(140, 142));
+    assert!(should_try_alt_shadow(140, 138));
+}
+
+#[test]
+fn golden_versatility_tax_and_pos_tax_kill_zero_return_mutation_f05() {
+    // Kills Mutant 1: versatility_tax_raw() -> 0
+    assert_eq!(versatility_tax_raw(10, 0x4000), 0);
+    assert_eq!(versatility_tax_raw(30, 0x4410), 38);
+    assert_eq!(versatility_tax_raw(20, 0x4001), 69);
+    assert_eq!(versatility_tax_raw(120, 0x7FFD), 100);
+    assert_eq!(versatility_tax_raw(i32::MAX, 0x1), 100);
+    assert_eq!(versatility_tax_raw(i32::MIN, 0x880), 0);
+
+    let mut dc_mc_st = [1i8; 15];
+    dc_mc_st[3] = 20;
+    dc_mc_st[7] = 20;
+    dc_mc_st[12] = 20;
+    assert_eq!(compute_pos_tax(&dc_mc_st), 38);
+
+    let mut gk_st = [1i8; 15];
+    gk_st[0] = 20;
+    gk_st[12] = 20;
+    assert_eq!(compute_pos_tax(&gk_st), 69);
 
     let mut versatile = [1i8; 15];
     for idx in [0, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12] {
         versatile[idx] = 20;
     }
-    // Native f32 intermediate: ((127.0f32 / 20.0f32) + 6.0f32) as f64 * 5.0 == 61.75000190734863
+    assert_eq!(compute_pos_tax(&versatile), 100);
     assert_eq!(
         compute_dvar90(160, 12, &versatile).to_bits(),
         0x404E_E000_1000_0000u64
@@ -297,49 +375,120 @@ fn golden_allocator_boundary_window_and_f2_transforms_kill_zero_window_mutation(
 }
 
 #[test]
-fn golden_fam_rating_to_pct_table_and_256_exhaustive_parity() {
-    const GOLDEN_1_TO_18: [f64; 18] = [
-        1.0, 1.0, 1.0, 8.0, 24.0, 40.0, 56.0, 64.0, 72.0, 80.0, 84.0, 88.0, 92.0, 94.0, 96.0, 98.0,
-        99.0, 100.0,
-    ];
-    for (idx, &expected) in GOLDEN_1_TO_18.iter().enumerate() {
-        let rating = (idx + 1) as i8;
-        assert_eq!(fam_rating_to_pct(rating), expected, "rating={rating}");
-    }
-    assert_eq!(fam_rating_to_pct(19), 100.0);
-    assert_eq!(fam_rating_to_pct(20), 100.0);
+fn golden_verified_27_2_0_steam_and_xgp_rvas_kill_any_rva_perturbation_f05() {
+    // Kills Mutant 6: STEAM_27_2_0.rva_rca_solver += 0x10 (and ANY 1-bit flip in all 42 verified RVAs!)
+    assert_eq!(STEAM_27_2_0.pe_timestamp, 0x6B13_2166);
+    assert_eq!(STEAM_27_2_0.size_of_image, 0x17FC_C000);
+    assert_eq!(STEAM_27_2_0.rva_rca_solver, 0x017B_2410);
+    assert_eq!(STEAM_27_2_0.rva_alloc_wrapper, 0x017B_C2D0);
+    assert_eq!(
+        STEAM_27_2_0.all_rvas(),
+        [
+            0x017B_2410,
+            0x017B_C2D0,
+            0x037C_61D7,
+            0x0177_11F2,
+            0x02F9_3AF5,
+            0x02F9_3B4E,
+            0x02F9_5435,
+            0x058C_9E40,
+            0x04E7_BFE8,
+            0x04E9_D6B8,
+            0x04E9_6948,
+            0x04EE_5638,
+            0x04EE_5B68,
+            0x0514_1848,
+            0x0514_1D78,
+            0x04CB_5E48,
+            0x04CB_63B8,
+            0x04F8_4D08,
+            0x04E5_BDB8,
+            0x04F6_FD88,
+            0x0512_8D58,
+        ]
+    );
 
-    let mut prev = 0.0f64;
-    for r in i8::MIN..=i8::MAX {
-        let got = fam_rating_to_pct(r);
-        let expected = ref_native_fam_rating_to_pct(r);
-        assert_eq!(got.to_bits(), expected.to_bits(), "mismatch at r={r}");
-        assert!((1.0..=100.0).contains(&got));
-        assert!(got >= prev);
-        prev = got;
-    }
-}
-
-#[test]
-fn golden_copy_non_foot_attributes_exact_mask() {
-    let mut live = [0xAAu8; BPD_SIZE];
-    let shadow = [0x55u8; BPD_SIZE];
-    copy_non_foot_attributes(&shadow, &mut live);
-
-    assert!(live[0x00..0x17].iter().all(|&b| b == 0xAA));
-    assert!(live[0x17..0x2F].iter().all(|&b| b == 0x55));
-    assert_eq!(live[0x2F], 0xAA);
-    assert_eq!(live[0x30], 0xAA);
-    assert!(live[0x31..0x4D].iter().all(|&b| b == 0x55));
-    assert!(live[0x4D..0x50].iter().all(|&b| b == 0xAA));
+    assert_eq!(XGP_27_2_0.pe_timestamp, 0x6B13_23E5);
+    assert_eq!(XGP_27_2_0.size_of_image, 0x1758_7000);
+    assert_eq!(XGP_27_2_0.rva_rca_solver, 0x0165_A1A0);
+    assert_eq!(XGP_27_2_0.rva_alloc_wrapper, 0x0166_4E90);
+    assert_eq!(
+        XGP_27_2_0.all_rvas(),
+        [
+            0x0165_A1A0,
+            0x0166_4E90,
+            0x0343_E872,
+            0x0161_F26A,
+            0x02CB_7728,
+            0x02CB_778D,
+            0x02CB_A139,
+            0x0544_F1D0,
+            0x04AA_8A98,
+            0x04AC_4A98,
+            0x04AB_FE38,
+            0x04AF_83C8,
+            0x04AF_88F8,
+            0x04CF_C938,
+            0x04CF_CE68,
+            0x048F_6948,
+            0x048F_6EB8,
+            0x04B8_C3C8,
+            0x04A8_A888,
+            0x04B7_B028,
+            0x04CE_6278,
+        ]
+    );
 }
 
 // ============================================================================
-// 2. Config & Strict Parser Properties (A6)
+// 1. Config, WeakFootCap, Packing & Strict Parser (CE-6, G-09, A6)
 // ============================================================================
 
 #[test]
-fn config_presets_and_distinct_modes_roundtrip() {
+fn config_abi_codes_and_48_state_bijection_are_globally_unique_ce6() {
+    let modes = all_valid_modes();
+    assert_eq!(modes.len(), 24);
+    let scopes = [FootCaScope::Global, FootCaScope::HumanClub];
+
+    let mut abi_codes = HashSet::new();
+    let mut packed_set = HashSet::new();
+    let mut serialized_set = HashSet::new();
+    let mut hash_set = HashSet::new();
+
+    for &mode in &modes {
+        assert!(abi_codes.insert(mode.abi_code()));
+        assert_eq!(mode.label(), mode.format_value());
+        assert_eq!(mode.label(), mode.to_string());
+        assert_eq!(mode.is_mutating(), mode.f_ref_raw().is_some());
+        if let Some(f_ref) = mode.f_ref_raw() {
+            assert!((5..=100).contains(&f_ref));
+            assert_eq!(f_ref % (RAW_FOOT_SCALE as i8), 0);
+        }
+
+        for &scope in &scopes {
+            let cfg = FootCaConfig { mode, scope };
+            let ser = cfg.serialize();
+            assert!(serialized_set.insert(ser.clone()));
+            assert_eq!(FootCaConfig::parse_strict(&ser), Ok(cfg));
+
+            let packed = pack_config(cfg);
+            assert!(packed_set.insert(packed));
+            assert_eq!(unpack_config(packed), cfg);
+
+            assert!(hash_set.insert(fnv1a_64(ser.as_bytes())));
+        }
+    }
+
+    assert_eq!(abi_codes.len(), 24);
+    assert_eq!(packed_set.len(), 48);
+    assert_eq!(serialized_set.len(), 48);
+    assert_eq!(hash_set.len(), 48);
+    assert_eq!(pack_config(FootCaConfig::default()), 0);
+    assert_eq!(unpack_config(0), FootCaConfig::default());
+}
+
+#[test]
+fn bundled_presets_match_embedded_defaults_a6() {
     let full = FootCaConfig::parse_strict(DEFAULT_FULL_CFG).expect("DEFAULT_FULL_CFG");
     let mild = FootCaConfig::parse_strict(DEFAULT_MILD_CFG).expect("DEFAULT_MILD_CFG");
     assert_eq!(
@@ -371,42 +520,48 @@ fn config_presets_and_distinct_modes_roundtrip() {
             scope: FootCaScope::Global
         })
     );
-
-    let mut abi_codes = HashSet::new();
-    let mut modes = vec![
-        FootCaMode::Off,
-        FootCaMode::Observe,
-        FootCaMode::Mild,
-        FootCaMode::Full,
-    ];
-    for r in 2u8..=20 {
-        if r != 10 {
-            modes.push(FootCaMode::Custom(r));
-        }
-    }
-    for m in modes {
-        assert!(abi_codes.insert(m.abi_code()));
-        for scope in [FootCaScope::Global, FootCaScope::HumanClub] {
-            let cfg = FootCaConfig { mode: m, scope };
-            assert_eq!(FootCaConfig::parse_strict(&cfg.serialize()), Ok(cfg));
-        }
-    }
 }
 
 proptest! {
     #![proptest_config(prop_cfg())]
 
     #[test]
-    fn prop_config_serialize_and_decorated_parse_roundtrip(
+    fn prop_weak_foot_cap_validation_clamping_and_raw_scaling(raw in any::<u8>()) {
+        let cap = WeakFootCap::new(raw);
+        let clamped = WeakFootCap::clamped(raw);
+        prop_assert!((MIN_WEAK_FOOT_RATING..=MAX_WEAK_FOOT_RATING).contains(&clamped.get()));
+        prop_assert!((5..=MAX_RAW_FOOT).contains(&clamped.raw_foot()));
+
+        if (MIN_WEAK_FOOT_RATING..=MAX_WEAK_FOOT_RATING).contains(&raw) {
+            let c = cap.expect("1..=20 must be valid");
+            prop_assert_eq!(c.get(), raw);
+            prop_assert_eq!(c.raw_foot(), (raw * RAW_FOOT_SCALE) as i8);
+            prop_assert_eq!(WeakFootCap::try_from(raw), Ok(c));
+            prop_assert_eq!(clamped, c);
+            prop_assert_eq!(c.to_string(), raw.to_string());
+        } else {
+            prop_assert!(cap.is_none());
+            prop_assert_eq!(WeakFootCap::try_from(raw), Err(raw));
+            if raw < MIN_WEAK_FOOT_RATING {
+                prop_assert_eq!(clamped, WeakFootCap::MIN);
+            } else {
+                prop_assert_eq!(clamped, WeakFootCap::MAX);
+            }
+        }
+    }
+
+    #[test]
+    fn prop_config_serialize_parse_and_pack_unpack_roundtrip(
         cfg in arb_config(),
         use_bom in any::<bool>(),
         use_crlf in any::<bool>(),
         uppercase in any::<bool>(),
+        upper_noise in any::<u16>(),
     ) {
         let canonical = cfg.serialize();
         prop_assert_eq!(FootCaConfig::parse_strict(&canonical), Ok(cfg));
 
-        let mut mode_tok = cfg.mode.format_value();
+        let mut mode_tok = cfg.mode.label();
         let mut scope_tok = cfg.scope.as_str().to_string();
         if uppercase {
             mode_tok.make_ascii_uppercase();
@@ -418,10 +573,41 @@ proptest! {
             "{bom}# comment header{nl}  MODE\t{mode_tok} # inline mode{nl}SCOPE {scope_tok} # inline scope{nl}"
         );
         prop_assert_eq!(FootCaConfig::parse_strict(&decorated), Ok(cfg));
+
+        let packed = pack_config(cfg);
+        prop_assert_eq!(packed & 0xFFFE_0000, 0);
+        prop_assert_eq!(unpack_config(packed), cfg);
+        let noisy = packed | ((u32::from(upper_noise) << 17) & 0xFFFE_0000);
+        prop_assert_eq!(unpack_config(noisy), cfg);
     }
 
     #[test]
-    fn prop_parse_strict_fuzz_never_panics_and_rejects_malformed(
+    fn prop_unpack_config_total_and_fails_closed_on_invalid_tags_or_caps(raw in any::<u32>()) {
+        let cfg = unpack_config(raw);
+        let tag = raw & 0xFF;
+        let payload = ((raw >> 8) & 0xFF) as u8;
+        let expected_mode = match tag {
+            0 => FootCaMode::Off,
+            1 => FootCaMode::Observe,
+            2 => FootCaMode::Mild,
+            3 => FootCaMode::Full,
+            4 => match WeakFootCap::new(payload) {
+                Some(cap) => FootCaMode::Custom(cap),
+                None => FootCaMode::Off,
+            },
+            _ => FootCaMode::Off,
+        };
+        let expected_scope = if ((raw >> 16) & 1) != 0 {
+            FootCaScope::HumanClub
+        } else {
+            FootCaScope::Global
+        };
+        prop_assert_eq!(cfg, FootCaConfig { mode: expected_mode, scope: expected_scope });
+        prop_assert_eq!(unpack_config(pack_config(cfg)), cfg);
+    }
+
+    #[test]
+    fn prop_parse_strict_fuzz_never_panics_and_rejects_malformed_constructs(
         fuzz in ".*",
         bad_custom in prop_oneof![Just(0u16), 21u16..=65535u16],
         bad_token in "[a-zA-Z0-9_]{1,12}".prop_filter("not a valid mode", |s| {
@@ -433,6 +619,7 @@ proptest! {
         match FootCaConfig::parse_strict(&fuzz) {
             Ok(parsed) => {
                 prop_assert_eq!(FootCaConfig::parse_strict(&parsed.serialize()), Ok(parsed));
+                prop_assert_eq!(unpack_config(pack_config(parsed)), parsed);
             }
             Err(errs) => {
                 prop_assert!(!errs.is_empty());
@@ -440,6 +627,8 @@ proptest! {
                     prop_assert!(e.line >= 1);
                     prop_assert!(!e.message.is_empty());
                 }
+                let formatted = format_parse_errors(&errs);
+                prop_assert!(formatted.contains("line "));
             }
         }
 
@@ -449,37 +638,50 @@ proptest! {
         let bad_mode = format!("mode {bad_token}\n");
         prop_assert!(FootCaConfig::parse_strict(&bad_mode).is_err());
 
-        let dup_mode = format!(
-            "mode {}\nmode {}\n",
-            cfg1.mode.format_value(),
-            cfg2.mode.format_value()
-        );
+        let dup_mode = format!("mode {}\nmode {}\n", cfg1.mode, cfg2.mode);
         prop_assert!(FootCaConfig::parse_strict(&dup_mode).is_err());
 
-        let dup_scope = format!(
-            "scope {}\nscope {}\n",
-            cfg1.scope.as_str(),
-            cfg2.scope.as_str()
-        );
+        let dup_scope = format!("scope {}\nscope {}\n", cfg1.scope, cfg2.scope);
         prop_assert!(FootCaConfig::parse_strict(&dup_scope).is_err());
 
-        let extra_tok = format!("mode {} extra\n", cfg1.mode.format_value());
+        let extra_tok = format!("mode {} extra\n", cfg1.mode);
         prop_assert!(FootCaConfig::parse_strict(&extra_tok).is_err());
 
         let double_bom = format!("\u{FEFF}\u{FEFF}{}", cfg1.serialize());
         prop_assert!(FootCaConfig::parse_strict(&double_bom).is_err());
 
-        let bare_cr = format!(
-            "mode {}\rscope {}",
-            cfg1.mode.format_value(),
-            cfg1.scope.as_str()
-        );
+        let bare_cr = format!("mode {}\rscope {}", cfg1.mode, cfg1.scope);
         prop_assert!(FootCaConfig::parse_strict(&bare_cr).is_err());
     }
+}
 
-    // ========================================================================
-    // 3. Familiarity, Versatility Tax & dVar90 Properties (Independent Oracles)
-    // ========================================================================
+// ============================================================================
+// 2. Familiarity Percentage, Versatility Tax & dVar90 (CE-9, M4)
+// ============================================================================
+
+#[test]
+fn fam_rating_to_pct_exhaustive_256_bit_exact_to_native_loop() {
+    const GOLDEN_1_TO_18: [f64; 18] = [
+        1.0, 1.0, 1.0, 8.0, 24.0, 40.0, 56.0, 64.0, 72.0, 80.0, 84.0, 88.0, 92.0, 94.0, 96.0, 98.0,
+        99.0, 100.0,
+    ];
+    for (idx, &expected) in GOLDEN_1_TO_18.iter().enumerate() {
+        assert_eq!(fam_rating_to_pct((idx + 1) as i8), expected);
+    }
+
+    let mut prev = 0.0f64;
+    for r in i8::MIN..=i8::MAX {
+        let got = fam_rating_to_pct(r);
+        let expected = ref_native_fam_rating_to_pct(r);
+        assert_eq!(got.to_bits(), expected.to_bits(), "mismatch at r={r}");
+        assert!((1.0..=100.0).contains(&got));
+        assert!(got >= prev);
+        prev = got;
+    }
+}
+
+proptest! {
+    #![proptest_config(prop_cfg())]
 
     #[test]
     fn prop_fam_rating_to_pct_monotone_bounded_and_bit_exact(a in any::<i8>(), b in any::<i8>()) {
@@ -488,15 +690,17 @@ proptest! {
         let fhi = fam_rating_to_pct(hi);
         prop_assert!((1.0..=100.0).contains(&flo));
         prop_assert!((1.0..=100.0).contains(&fhi));
+        prop_assert_eq!(flo.fract(), 0.0);
+        prop_assert_eq!(fhi.fract(), 0.0);
         prop_assert!(flo <= fhi);
         prop_assert_eq!(flo.to_bits(), ref_native_fam_rating_to_pct(lo).to_bits());
         prop_assert_eq!(fhi.to_bits(), ref_native_fam_rating_to_pct(hi).to_bits());
     }
 
     #[test]
-    fn prop_versatility_tax_raw_matches_independent_oracle_and_monotone(
-        p1_a in arb_safe_i32(),
-        p1_b in arb_safe_i32(),
+    fn prop_versatility_tax_raw_matches_oracle_no_overflow_ce9_and_monotone(
+        p1_a in arb_edge_i32(),
+        p1_b in arb_edge_i32(),
         mask in any::<u32>(),
         high_noise in any::<u16>(),
     ) {
@@ -514,11 +718,11 @@ proptest! {
     }
 
     #[test]
-    fn prop_compute_pos_tax_matches_independent_oracle_sw_invariant_and_monotone(
+    fn prop_compute_pos_tax_matches_oracle_sw_invariant_and_monotone(
         valid_pos in arb_valid_positions(),
         any_pos in arb_any_positions(),
         sw_override in any::<i8>(),
-        bump_idx in (0usize..15).prop_filter("non-SW slot", |&i| i != 1),
+        bump_idx in (0usize..POS_SLOT_COUNT).prop_filter("non-SW slot", |&i| i != 1),
         bump_delta in 0i8..=19i8,
     ) {
         let tax_any = compute_pos_tax(&any_pos);
@@ -536,7 +740,7 @@ proptest! {
     }
 
     #[test]
-    fn prop_compute_dvar90_matches_independent_oracle_and_monotone(
+    fn prop_compute_dvar90_finite_bounded_monotone_and_independent_oracle_m4(
         ca_a in arb_edge_i16(),
         ca_b in arb_edge_i16(),
         best_pos in any::<i8>(),
@@ -546,12 +750,13 @@ proptest! {
         let d_lo = compute_dvar90(ca_lo, best_pos, &positions);
         let d_hi = compute_dvar90(ca_hi, best_pos, &positions);
 
-        prop_assert!(d_lo.is_finite() && d_hi.is_finite());
+        prop_assert!(d_lo.is_finite());
+        prop_assert!(d_hi.is_finite());
         prop_assert!((30.25..=80.0).contains(&d_lo));
         prop_assert!((30.25..=80.0).contains(&d_hi));
         prop_assert!(d_lo <= d_hi);
 
-        let fam = if (0..15).contains(&best_pos) {
+        let fam = if (0..POS_SLOT_COUNT as i8).contains(&best_pos) {
             positions[best_pos as usize]
         } else {
             20
@@ -562,10 +767,26 @@ proptest! {
         let expected = ((((ca_adj - tax_ded) as f32) / 20.0f32 + 6.0f32) as f64) * 5.0;
         prop_assert_eq!(d_lo.to_bits(), expected.to_bits());
     }
+}
 
-    // ========================================================================
-    // 4. F2 Foot Transforms, Allocator Foot Selector & Non-Foot Mask
-    // ========================================================================
+#[test]
+fn compute_dvar90_preserves_m4_ca112_f32_rounding_witness() {
+    let mut st = [1i8; POS_SLOT_COUNT];
+    st[12] = 20;
+    let d112 = compute_dvar90(112, 12, &st);
+    assert!(d112 > 58.0);
+    assert_eq!(
+        d112.to_bits(),
+        ((((112.0f32 / 20.0f32) + 6.0f32) as f64) * 5.0).to_bits()
+    );
+}
+
+// ============================================================================
+// 3. F2 Foot Transforms & Allocator Foot Selector (R2-01, CE-10, G-01, G-25)
+// ============================================================================
+
+proptest! {
+    #![proptest_config(prop_cfg())]
 
     #[test]
     fn prop_f2_feet_and_selector_metamorphic_properties(
@@ -578,29 +799,34 @@ proptest! {
         let s100 = f2_strong100_feet(lf, rf, f_ref);
 
         prop_assert_eq!(naive.0.max(naive.1), lf.max(rf));
-        prop_assert_eq!(s100.0.max(s100.1), 100);
+        prop_assert_eq!(s100.0.max(s100.1), MAX_RAW_FOOT);
 
         let expected_weak = lf.min(rf).min(f_ref);
         prop_assert_eq!(naive.0.min(naive.1), expected_weak);
         prop_assert_eq!(s100.0.min(s100.1), expected_weak);
+        prop_assert!(naive.0.min(naive.1) <= f_ref);
+        prop_assert!(s100.0.min(s100.1) <= f_ref);
 
-        // Idempotence
         prop_assert_eq!(f2_naive_feet(naive.0, naive.1, f_ref), naive);
         prop_assert_eq!(f2_strong100_feet(s100.0, s100.1, f_ref), s100);
 
         let plan = select_allocator_feet(lf, rf, f_ref, dvar90);
         let plan_sw = select_allocator_feet(rf, lf, f_ref, dvar90);
         if lf != rf {
+            let naive_sw = f2_naive_feet(rf, lf, f_ref);
+            let s100_sw = f2_strong100_feet(rf, lf, f_ref);
+            prop_assert_eq!(naive_sw, (naive.1, naive.0));
+            prop_assert_eq!(s100_sw, (s100.1, s100.0));
             prop_assert_eq!(plan_sw.primary, (plan.primary.1, plan.primary.0));
             prop_assert_eq!(plan_sw.boundary_alt, plan.boundary_alt.map(|(a, b)| (b, a)));
         } else {
             prop_assert_eq!(plan, plan_sw);
-            prop_assert!(plan.primary.0 == lf || plan.primary.0 == 100);
+            prop_assert!(plan.primary.0 == lf || plan.primary.0 == MAX_RAW_FOOT);
             prop_assert_eq!(plan.primary.1, lf.min(f_ref));
         }
 
         let strong = lf.max(rf);
-        if strong == 100 {
+        if strong == MAX_RAW_FOOT {
             prop_assert_eq!(
                 plan,
                 AllocatorFootPlan {
@@ -621,6 +847,39 @@ proptest! {
     }
 
     #[test]
+    fn prop_select_allocator_feet_ce10_above_100_and_nan_handling(
+        over in 101i8..=127i8,
+        weak in 1i8..=100i8,
+        f_ref in 5i8..=100i8,
+        dvar90 in 30.25f64..=80.0f64,
+        swap in any::<bool>(),
+    ) {
+        let (lf, rf) = if swap { (weak, over) } else { (over, weak) };
+
+        let plan = select_allocator_feet(lf, rf, f_ref, dvar90);
+        prop_assert_eq!(plan.primary, f2_strong100_feet(lf, rf, f_ref));
+        prop_assert_eq!(plan.primary.0.max(plan.primary.1), MAX_RAW_FOOT);
+        prop_assert_eq!(plan.boundary_alt, None);
+
+        let nan_plan = select_allocator_feet(lf, rf, f_ref, f64::NAN);
+        prop_assert_eq!(
+            nan_plan,
+            AllocatorFootPlan {
+                primary: f2_naive_feet(lf, rf, f_ref),
+                boundary_alt: None,
+            }
+        );
+    }
+}
+
+// ============================================================================
+// 4. Non-Foot Attribute Mask Preservation (G-04)
+// ============================================================================
+
+proptest! {
+    #![proptest_config(prop_cfg())]
+
+    #[test]
     fn prop_copy_non_foot_attributes_disjoint_mask_and_idempotence(
         shadow in arb_bpd(),
         live_init in arb_bpd(),
@@ -632,11 +891,295 @@ proptest! {
         prop_assert_eq!(live[0x2F], live_init[0x2F]);
         prop_assert_eq!(live[0x30], live_init[0x30]);
         prop_assert_eq!(&live[0x4D..0x50], &live_init[0x4D..0x50]);
+
         prop_assert_eq!(&live[0x17..0x2F], &shadow[0x17..0x2F]);
         prop_assert_eq!(&live[0x31..0x4D], &shadow[0x31..0x4D]);
 
         let after_first = live;
         copy_non_foot_attributes(&shadow, &mut live);
         prop_assert_eq!(live, after_first);
+
+        let mut self_copy = live_init;
+        copy_non_foot_attributes(&live_init, &mut self_copy);
+        prop_assert_eq!(self_copy, live_init);
+    }
+}
+
+// ============================================================================
+// 5. Policy: resolve_best_pos, eval_cliff_safe_rca_policy & Dual-Shadow (B3, CE-1, CE-12)
+// ============================================================================
+
+proptest! {
+    #![proptest_config(prop_cfg())]
+
+    #[test]
+    fn prop_resolve_best_pos_matches_native_reference_without_sw_trap(
+        positions in prop::array::uniform15(-5i8..=20i8),
+        scores in prop::array::uniform15(1i16..=200i16),
+    ) {
+        let expected = ref_native_resolve_best_pos(&positions, |p| scores[p as usize]);
+        let mut calls = Vec::new();
+        let got = resolve_best_pos(&positions, |p| {
+            calls.push(p);
+            scores[p as usize]
+        });
+
+        prop_assert_eq!(got, expected);
+        prop_assert_ne!(got, 1);
+
+        for &p in &calls {
+            prop_assert_ne!(p, 1);
+            prop_assert!(positions[p as usize] >= 12);
+        }
+
+        let eligible: Vec<i8> = NATIVE_POS_EVAL_ORDER
+            .iter()
+            .copied()
+            .filter(|&p| positions[p as usize] >= 12)
+            .collect();
+        if positions[0] >= 15 {
+            prop_assert_eq!(got, 0);
+            prop_assert!(calls.is_empty());
+        } else if eligible.len() == 1 {
+            prop_assert_eq!(got, eligible[0]);
+            prop_assert!(calls.is_empty() || calls == eligible);
+        } else {
+            prop_assert_eq!(calls, eligible);
+        }
+    }
+
+    #[test]
+    fn prop_resolve_best_pos_sw_high_never_triggers_false_skip_and_preserves_ce12(
+        sw_fam in 12i8..=20i8,
+        low_playable in prop::array::uniform15(1i8..=11i8),
+        nonpos_playable in prop::array::uniform15(-10i8..=0i8),
+    ) {
+        let mut pos_low = low_playable;
+        pos_low[1] = sw_fam;
+        let mut calls = 0usize;
+        let res_low = resolve_best_pos(&pos_low, |_| {
+            calls += 1;
+            100
+        });
+        prop_assert_eq!(res_low, 0);
+        prop_assert_eq!(calls, 0);
+
+        let mut pos_nonpos = nonpos_playable;
+        pos_nonpos[1] = sw_fam;
+        let res_nonpos = resolve_best_pos(&pos_nonpos, |_| {
+            calls += 1;
+            100
+        });
+        prop_assert_eq!(res_nonpos, -1);
+        prop_assert_eq!(calls, 0);
+
+        prop_assert!(!is_cached_best_pos_valid(1, &pos_low));
+        prop_assert!(!is_cached_best_pos_valid(-1, &pos_low));
+        prop_assert!(!is_cached_best_pos_valid(15, &pos_low));
+    }
+
+    #[test]
+    fn prop_resolve_best_pos_b3_tie_break_and_real_foot_ranking(
+        dc_score in 1i16..=200i16,
+        st_score in 1i16..=200i16,
+    ) {
+        let mut pos = [1i8; POS_SLOT_COUNT];
+        pos[3] = 20;
+        pos[12] = 20;
+
+        let winner = resolve_best_pos(&pos, |p| match p {
+            3 => dc_score,
+            12 => st_score,
+            _ => 1,
+        });
+        let expected = if st_score >= dc_score { 12 } else { 3 };
+        prop_assert_eq!(winner, expected);
+    }
+
+    #[test]
+    fn prop_eval_cliff_safe_rca_policy_exact_strong100_gate_and_min_bound(
+        lf in 1i8..=120i8,
+        rf in 1i8..=120i8,
+        f_ref in 5i8..=100i8,
+        r_naive_score in 1i16..=200i16,
+        r_s100_score in 1i16..=200i16,
+    ) {
+        let expected_naive = f2_naive_feet(lf, rf, f_ref);
+        let expected_s100 = f2_strong100_feet(lf, rf, f_ref);
+        let mut seen = Vec::new();
+
+        let out = eval_cliff_safe_rca_policy(lf, rf, f_ref, |a, b| {
+            seen.push((a, b));
+            if seen.len() == 1 {
+                r_naive_score
+            } else {
+                r_s100_score
+            }
+        });
+
+        prop_assert_eq!(seen[0], expected_naive);
+        if lf.max(rf) == 100 {
+            prop_assert_eq!(seen.len(), 1);
+            prop_assert_eq!(out, r_naive_score);
+        } else {
+            prop_assert_eq!(seen.len(), 2);
+            prop_assert_eq!(seen[1], expected_s100);
+            prop_assert_eq!(out, r_naive_score.min(r_s100_score));
+        }
+    }
+
+    #[test]
+    fn prop_dual_shadow_selection_overflow_free_ce1(
+        stored_ca in arb_edge_i16(),
+        rca_p in arb_edge_i16(),
+        rca_a in arb_edge_i16(),
+    ) {
+        let err_p = (i32::from(rca_p) - i32::from(stored_ca)).unsigned_abs();
+        let err_a = (i32::from(rca_a) - i32::from(stored_ca)).unsigned_abs();
+
+        prop_assert_eq!(
+            should_try_alt_shadow(stored_ca, rca_p),
+            err_p > u32::from(EXPECTED_RETRY_ERR_THRESHOLD)
+        );
+        prop_assert_eq!(
+            choose_dual_shadow_candidate(stored_ca, rca_p, rca_a),
+            err_a < err_p
+        );
+        prop_assert!(!choose_dual_shadow_candidate(stored_ca, rca_p, rca_p));
+    }
+}
+
+// ============================================================================
+// 6. Profiles: Passthrough Underflow Safety, Cross-Profile Isolation & Bounds
+// ============================================================================
+
+#[test]
+fn profiles_all_rvas_bounds_alignment_and_disjointness() {
+    let mut global_rvas = HashSet::new();
+    let mut pe_ids = HashSet::new();
+    let formatted = format_supported_builds();
+
+    for profile in PROFILES {
+        assert!(pe_ids.insert((profile.pe_timestamp, profile.size_of_image)));
+        assert!(formatted.contains(profile.id));
+        assert!(formatted.contains(profile.display_name));
+
+        let soi = profile.size_of_image as usize;
+        assert_eq!(profile.rva_rca_solver & 15, 0);
+        assert_eq!(profile.rva_alloc_wrapper & 15, 0);
+
+        let rvas = profile.all_rvas();
+        assert_eq!(rvas.len(), 21);
+        let mut local = HashSet::new();
+        for &rva in &rvas {
+            assert!(rva > 0 && rva + TRAMPOLINE_PROLOGUE_LEN <= soi);
+            assert!(local.insert(rva));
+            assert!(global_rvas.insert(rva));
+        }
+
+        for &scope_rva in &profile.scope.all_rvas() {
+            assert_eq!(scope_rva & 7, 0);
+        }
+    }
+    assert_eq!(global_rvas.len(), 42);
+    assert_ne!(STEAM_27_2_0.prologue_alloc, XGP_27_2_0.prologue_alloc);
+    assert_eq!(STEAM_27_2_0.prologue_alloc[15], 0xA8);
+    assert_eq!(XGP_27_2_0.prologue_alloc[15], 0x98);
+}
+
+proptest! {
+    #![proptest_config(prop_cfg())]
+
+    #[test]
+    fn prop_profiles_passthrough_underflow_safe_and_cross_isolated(
+        module_base in any::<usize>(),
+        caller_ret in any::<usize>(),
+        safe_base in 0x1000_0000usize..=0x7FFF_0000_0000usize,
+    ) {
+        for profile in PROFILES {
+            let expected = caller_ret
+                .checked_sub(module_base)
+                .is_some_and(|rva| profile.rca_passthrough_ret_rvas.contains(&rva));
+            prop_assert_eq!(
+                should_passthrough_rca_caller(profile, module_base, caller_ret),
+                expected
+            );
+        }
+
+        for &rva in &STEAM_27_2_0.rca_passthrough_ret_rvas {
+            let addr = safe_base + rva;
+            prop_assert!(should_passthrough_rca_caller(&STEAM_27_2_0, safe_base, addr));
+            prop_assert!(!should_passthrough_rca_caller(&XGP_27_2_0, safe_base, addr));
+        }
+        for &rva in &XGP_27_2_0.rca_passthrough_ret_rvas {
+            let addr = safe_base + rva;
+            prop_assert!(should_passthrough_rca_caller(&XGP_27_2_0, safe_base, addr));
+            prop_assert!(!should_passthrough_rca_caller(&STEAM_27_2_0, safe_base, addr));
+        }
+    }
+
+    #[test]
+    fn prop_select_profile_matches_only_exact_verified_pairs(
+        ts in prop_oneof![
+            1 => Just(0x6B13_2166u32),
+            1 => Just(0x6B13_23E5u32),
+            4 => any::<u32>(),
+        ],
+        soi in prop_oneof![
+            1 => Just(0x17FC_C000u32),
+            1 => Just(0x1758_7000u32),
+            4 => any::<u32>(),
+        ],
+    ) {
+        let got = select_profile(ts, soi);
+        prop_assert_eq!(got, find_build_profile(ts, soi));
+
+        let expected = if ts == 0x6B13_2166 && soi == 0x17FC_C000 {
+            Some(&STEAM_27_2_0)
+        } else if ts == 0x6B13_23E5 && soi == 0x1758_7000 {
+            Some(&XGP_27_2_0)
+        } else {
+            None
+        };
+        prop_assert_eq!(got, expected);
+    }
+}
+
+// ============================================================================
+// 7. FNV-1a 64-bit Content Hash (CE-4 & Avalanche)
+// ============================================================================
+
+#[test]
+fn fnv1a_64_matches_golden_vectors_and_distinguishes_ce4_23_byte_configs() {
+    assert_eq!(fnv1a_64(b""), 0xcbf2_9ce4_8422_2325);
+    assert_eq!(fnv1a_64(b"foobar"), 0x8594_4171_f739_67e8);
+    let full = b"mode full\nscope global\n";
+    let mild = b"mode mild\nscope global\n";
+    assert_eq!(full.len(), 23);
+    assert_eq!(mild.len(), 23);
+    assert_ne!(fnv1a_64(full), fnv1a_64(mild));
+}
+
+proptest! {
+    #![proptest_config(prop_cfg())]
+
+    #[test]
+    fn prop_fnv1a_64_deterministic_single_bit_avalanche_and_length_sensitivity(
+        data in prop::collection::vec(any::<u8>(), 1..=256),
+        bit_pos in any::<usize>(),
+        extra_byte in any::<u8>(),
+    ) {
+        let h0 = fnv1a_64(&data);
+        prop_assert_eq!(fnv1a_64(&data), h0);
+
+        let byte_idx = (bit_pos / 8) % data.len();
+        let bit_mask = 1u8 << (bit_pos % 8);
+        let mut flipped = data.clone();
+        flipped[byte_idx] ^= bit_mask;
+        prop_assert_ne!(h0, fnv1a_64(&flipped));
+
+        let mut extended = data;
+        extended.push(extra_byte);
+        prop_assert_ne!(h0, fnv1a_64(&extended));
     }
 }

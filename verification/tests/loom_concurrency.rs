@@ -1,58 +1,29 @@
-//! Bounded `loom 0.7` concurrency protocol models for `B1` publish-before-patch,
-//! `HotFootCaConfig` atomic `AtomicU32` publication (`A2`), and the `STARTED`/`RUNTIME` latch (`CE-8`).
+//! Bounded `loom 0.7` concurrency models mirroring the `cdylib` native-hook synchronization
+//! protocols under `verification/`:
+//! 1. **Model 1 — `B1` Publish-Before-Patch (`OnceLock<HookRuntime>` + `armed` + `Release`/`Acquire`)**:
+//!    Models pre-publication of `HookRuntime` fields before `PreparedTrampoline::activate_all_quiesced`
+//!    exposes the patched entry point (`Release`), racing against concurrent detour readers (`Acquire`).
+//! 2. **Model 2 — `HotFootCaConfig` Lock-Free Atomic Writer ↔ Multi-Reader (`Release`/`Acquire`, `A2`)**:
+//!    Drives real `fm27_foot_ca_core::{pack_config, unpack_config}` on `AtomicU32`, verifying 0 torn
+//!    configs and per-reader monotonicity across all bounded Loom permutations.
+//! 3. **Model 3 — `STARTED` / `RUNTIME` / `armed` Fail-Closed Latch (`CE-8`)**:
+//!    Models `fm27_foot_ca_start` + `install_hooks` (`OnceLock` + `armed: AtomicBool`), verifying
+//!    single-winner exclusivity, pre-`install_hooks` retry, and post-`RUNTIME` fail-closed latching.
 
 use std::sync::Arc as StdArc;
 use std::sync::atomic::{AtomicUsize as StdAtomicUsize, Ordering as StdOrdering};
 
-use fm27_foot_ca_core::{FootCaConfig, FootCaMode, FootCaScope};
+use fm27_foot_ca_core::profiles::STEAM_27_2_0;
+use fm27_foot_ca_core::{
+    FootCaConfig, FootCaMode, FootCaScope, WeakFootCap, pack_config, unpack_config,
+};
 use loom::cell::UnsafeCell;
 use loom::sync::Arc;
 use loom::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use loom::thread;
 
-#[inline]
-const fn pack_cfg_model(cfg: FootCaConfig) -> u32 {
-    let mode_bits = match cfg.mode {
-        FootCaMode::Off => 0,
-        FootCaMode::Observe => 1,
-        FootCaMode::Mild => 2,
-        FootCaMode::Full => 3,
-        FootCaMode::Custom(v) => 4 | ((v as u32) << 8),
-    };
-    let scope_bits = match cfg.scope {
-        FootCaScope::Global => 0,
-        FootCaScope::HumanClub => 1 << 16,
-    };
-    mode_bits | scope_bits
-}
-
-#[inline]
-const fn unpack_cfg_model(packed: u32) -> FootCaConfig {
-    let mode = match packed & 0xFF {
-        0 => FootCaMode::Off,
-        1 => FootCaMode::Observe,
-        2 => FootCaMode::Mild,
-        3 => FootCaMode::Full,
-        4 => {
-            let v = ((packed >> 8) & 0xFF) as u8;
-            if v >= 1 && v <= 20 {
-                FootCaMode::Custom(v)
-            } else {
-                FootCaMode::Off
-            }
-        }
-        _ => FootCaMode::Off,
-    };
-    let scope = if ((packed >> 16) & 1) != 0 {
-        FootCaScope::HumanClub
-    } else {
-        FootCaScope::Global
-    };
-    FootCaConfig { mode, scope }
-}
-
 // ============================================================================
-// Model 1: B1 Publish-Before-Patch (Release / Acquire)
+// Model 1: B1 Publish-Before-Patch (OnceLock<HookRuntime> + armed)
 // ============================================================================
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -64,9 +35,8 @@ struct PublishedRuntime {
 
 struct HookInstallState {
     runtime: UnsafeCell<PublishedRuntime>,
-    orig_rca_addr: AtomicUsize,
-    orig_alloc_addr: AtomicUsize,
-    patched: AtomicBool,
+    runtime_set: AtomicBool,
+    armed: AtomicBool,
 }
 
 unsafe impl Sync for HookInstallState {}
@@ -79,18 +49,17 @@ impl HookInstallState {
                 orig_alloc_addr: 0,
                 profile_tag: 0,
             }),
-            orig_rca_addr: AtomicUsize::new(0),
-            orig_alloc_addr: AtomicUsize::new(0),
-            patched: AtomicBool::new(false),
+            runtime_set: AtomicBool::new(false),
+            armed: AtomicBool::new(false),
         }
     }
 }
 
 #[test]
 fn loom_b1_publish_before_patch_zero_torn_or_uninit_reads() {
-    const EXPECTED_RCA: usize = 0x1_817B_2410;
-    const EXPECTED_ALLOC: usize = 0x1_817B_C2D0;
-    const EXPECTED_TAG: u32 = 0x6B13_2166;
+    const EXPECTED_RCA: usize = 0x1_8000_0000 + STEAM_27_2_0.rva_rca_solver;
+    const EXPECTED_ALLOC: usize = 0x1_8000_0000 + STEAM_27_2_0.rva_alloc_wrapper;
+    const EXPECTED_TAG: u32 = STEAM_27_2_0.pe_timestamp;
 
     let permutations = StdArc::new(StdAtomicUsize::new(0));
     let perms_clone = permutations.clone();
@@ -101,29 +70,27 @@ fn loom_b1_publish_before_patch_zero_torn_or_uninit_reads() {
 
         let r1_state = state.clone();
         let reader_rca = thread::spawn(move || {
-            if r1_state.patched.load(Ordering::Acquire) {
+            if r1_state.armed.load(Ordering::Acquire) {
+                assert!(r1_state.runtime_set.load(Ordering::Acquire));
                 let published = r1_state.runtime.with(|ptr| unsafe { *ptr });
                 assert_eq!(published.orig_rca_addr, EXPECTED_RCA);
                 assert_eq!(published.orig_alloc_addr, EXPECTED_ALLOC);
                 assert_eq!(published.profile_tag, EXPECTED_TAG);
-                assert_eq!(r1_state.orig_rca_addr.load(Ordering::Acquire), EXPECTED_RCA);
             }
         });
 
         let r2_state = state.clone();
         let reader_alloc = thread::spawn(move || {
-            if r2_state.patched.load(Ordering::Acquire) {
+            if r2_state.armed.load(Ordering::Acquire) {
+                assert!(r2_state.runtime_set.load(Ordering::Acquire));
                 let published = r2_state.runtime.with(|ptr| unsafe { *ptr });
                 assert_eq!(published.orig_rca_addr, EXPECTED_RCA);
                 assert_eq!(published.orig_alloc_addr, EXPECTED_ALLOC);
                 assert_eq!(published.profile_tag, EXPECTED_TAG);
-                assert_eq!(
-                    r2_state.orig_alloc_addr.load(Ordering::Acquire),
-                    EXPECTED_ALLOC
-                );
             }
         });
 
+        // Installer: publish OnceLock<HookRuntime> payload BEFORE arming detours (`B1`).
         state.runtime.with_mut(|ptr| unsafe {
             *ptr = PublishedRuntime {
                 orig_rca_addr: EXPECTED_RCA,
@@ -131,11 +98,8 @@ fn loom_b1_publish_before_patch_zero_torn_or_uninit_reads() {
                 profile_tag: EXPECTED_TAG,
             };
         });
-        state.orig_rca_addr.store(EXPECTED_RCA, Ordering::Release);
-        state
-            .orig_alloc_addr
-            .store(EXPECTED_ALLOC, Ordering::Release);
-        state.patched.store(true, Ordering::Release);
+        state.runtime_set.store(true, Ordering::Release);
+        state.armed.store(true, Ordering::Release);
 
         reader_rca.join().unwrap();
         reader_alloc.join().unwrap();
@@ -152,14 +116,15 @@ fn loom_b1_negative_control_patch_before_publish_is_caught() {
         let reader_state = state.clone();
 
         let reader = thread::spawn(move || {
-            if reader_state.patched.load(Ordering::Acquire) {
-                let rca = reader_state.orig_rca_addr.load(Ordering::Acquire);
-                assert_ne!(rca, 0);
+            if reader_state.armed.load(Ordering::Acquire) {
+                assert!(reader_state.runtime_set.load(Ordering::Acquire));
             }
         });
 
-        state.patched.store(true, Ordering::Release);
-        state.orig_rca_addr.store(0x1_817B_2410, Ordering::Release);
+        // Buggy v1.0.0 order: arm/patch FIRST, publish RUNTIME SECOND!
+        state.armed.store(true, Ordering::Release);
+        state.runtime_set.store(true, Ordering::Release);
+
         reader.join().unwrap();
     });
 }
@@ -179,7 +144,7 @@ fn loom_hot_config_lock_free_writer_multi_reader_untorn_and_monotone() {
         scope: FootCaScope::HumanClub,
     };
     let cfg2 = FootCaConfig {
-        mode: FootCaMode::Custom(7),
+        mode: FootCaMode::Custom(WeakFootCap::new(7).unwrap()),
         scope: FootCaScope::Global,
     };
 
@@ -191,7 +156,7 @@ fn loom_hot_config_lock_free_writer_multi_reader_untorn_and_monotone() {
         } else if cfg == cfg2 {
             2
         } else {
-            panic!("observed torn FootCaConfig: {cfg:?}");
+            panic!("observed torn/unpublished FootCaConfig: {cfg:?}");
         }
     };
 
@@ -200,28 +165,36 @@ fn loom_hot_config_lock_free_writer_multi_reader_untorn_and_monotone() {
 
     loom::model(move || {
         perms_clone.fetch_add(1, StdOrdering::Relaxed);
-        let packed = Arc::new(AtomicU32::new(pack_cfg_model(cfg0)));
+        let packed = Arc::new(AtomicU32::new(pack_config(cfg0)));
 
         let r1 = packed.clone();
         let worker_1 = thread::spawn(move || {
-            let s_a = stage_of(unpack_cfg_model(r1.load(Ordering::Acquire)));
-            let s_b = stage_of(unpack_cfg_model(r1.load(Ordering::Acquire)));
-            assert!(s_b >= s_a);
+            let raw_a = r1.load(Ordering::Acquire);
+            let a = unpack_config(raw_a);
+            assert_eq!(pack_config(a), raw_a);
+            let raw_b = r1.load(Ordering::Acquire);
+            let b = unpack_config(raw_b);
+            assert_eq!(pack_config(b), raw_b);
+            assert!(stage_of(b) >= stage_of(a));
         });
 
         let r2 = packed.clone();
         let worker_2 = thread::spawn(move || {
-            let s_a = stage_of(unpack_cfg_model(r2.load(Ordering::Acquire)));
-            let s_b = stage_of(unpack_cfg_model(r2.load(Ordering::Acquire)));
-            assert!(s_b >= s_a);
+            let raw_a = r2.load(Ordering::Acquire);
+            let a = unpack_config(raw_a);
+            assert_eq!(pack_config(a), raw_a);
+            let raw_b = r2.load(Ordering::Acquire);
+            let b = unpack_config(raw_b);
+            assert_eq!(pack_config(b), raw_b);
+            assert!(stage_of(b) >= stage_of(a));
         });
 
-        packed.store(pack_cfg_model(cfg1), Ordering::Release);
-        packed.store(pack_cfg_model(cfg2), Ordering::Release);
+        packed.store(pack_config(cfg1), Ordering::Release);
+        packed.store(pack_config(cfg2), Ordering::Release);
 
         worker_1.join().unwrap();
         worker_2.join().unwrap();
-        assert_eq!(unpack_cfg_model(packed.load(Ordering::Acquire)), cfg2);
+        assert_eq!(unpack_config(packed.load(Ordering::Acquire)), cfg2);
     });
 
     assert!(permutations.load(StdOrdering::Relaxed) > 0);
@@ -249,17 +222,18 @@ fn loom_hot_config_negative_control_split_atomics_tear_mode_and_scope() {
 }
 
 // ============================================================================
-// Model 3: STARTED / RUNTIME Latch (CE-8)
+// Model 3: STARTED / RUNTIME / armed Fail-Closed Latch (CE-8)
 // ============================================================================
 
 const START_OK: i32 = 0;
-const START_PRE_PUBLISH_ERR: i32 = 1;
+const START_PRE_INSTALL_ERR: i32 = 1;
 const START_ALREADY_RUNNING: i32 = 3;
 const START_ACTIVATE_FAILED_LATCHED: i32 = 4;
 
 struct StartupLatchModel {
     started: AtomicBool,
     runtime_ready: AtomicBool,
+    armed: AtomicBool,
     runtime_owner: UnsafeCell<Option<usize>>,
     runtime_publishes: AtomicUsize,
 }
@@ -271,12 +245,18 @@ impl StartupLatchModel {
         Self {
             started: AtomicBool::new(false),
             runtime_ready: AtomicBool::new(false),
+            armed: AtomicBool::new(false),
             runtime_owner: UnsafeCell::new(None),
             runtime_publishes: AtomicUsize::new(0),
         }
     }
 
-    fn try_start(&self, caller_id: usize, pre_publish_ok: bool, activate_ok: bool) -> i32 {
+    /// Mirrors `lib.rs:fm27_foot_ca_start` + `worker_main` + `hooks::install_hooks`:
+    /// - Pre-`install_hooks` failures (bad paths, bad config, spawn failure, module-wait timeout)
+    ///   cleanly reset `started = false` before `RUNTIME` is ever touched.
+    /// - Once `install_hooks` latches `RUNTIME`, activation failure leaves `armed = false`
+    ///   (`active_mode_code() == 0`) and keeps `started = true` fail-closed (`CE-8`).
+    fn try_start(&self, caller_id: usize, pre_install_ok: bool, activate_ok: bool) -> i32 {
         if self
             .started
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -284,18 +264,24 @@ impl StartupLatchModel {
         {
             return START_ALREADY_RUNNING;
         }
-        if !pre_publish_ok {
+
+        if !pre_install_ok {
             self.started.store(false, Ordering::Release);
-            return START_PRE_PUBLISH_ERR;
+            return START_PRE_INSTALL_ERR;
         }
+
         assert!(!self.runtime_ready.load(Ordering::Acquire));
         self.runtime_owner
             .with_mut(|ptr| unsafe { *ptr = Some(caller_id) });
         self.runtime_publishes.fetch_add(1, Ordering::Relaxed);
         self.runtime_ready.store(true, Ordering::Release);
+
         if !activate_ok {
+            // Stay fail-closed (`armed` remains false -> active_mode_code() == 0).
             return START_ACTIVATE_FAILED_LATCHED;
         }
+
+        self.armed.store(true, Ordering::Release);
         START_OK
     }
 }
@@ -304,8 +290,10 @@ impl StartupLatchModel {
 fn loom_ce8_concurrent_start_single_winner_and_once_runtime_publish() {
     loom::model(|| {
         let latch = Arc::new(StartupLatchModel::new());
+
         let l1 = latch.clone();
         let t1 = thread::spawn(move || l1.try_start(1, true, true));
+
         let l2 = latch.clone();
         let t2 = thread::spawn(move || l2.try_start(2, true, true));
 
@@ -314,6 +302,7 @@ fn loom_ce8_concurrent_start_single_winner_and_once_runtime_publish() {
             t1.join().unwrap(),
             t2.join().unwrap(),
         ];
+
         assert_eq!(results.iter().filter(|&&r| r == START_OK).count(), 1);
         assert_eq!(
             results
@@ -323,6 +312,52 @@ fn loom_ce8_concurrent_start_single_winner_and_once_runtime_publish() {
             2
         );
         assert_eq!(latch.runtime_publishes.load(Ordering::Acquire), 1);
+        assert!(latch.armed.load(Ordering::Acquire));
+        let winning_caller = results.iter().position(|&r| r == START_OK).unwrap();
+        assert_eq!(
+            latch.runtime_owner.with(|ptr| unsafe { *ptr }),
+            Some(winning_caller)
+        );
+    });
+}
+
+#[test]
+fn loom_ce8_pre_install_retry_safe_and_post_publish_failure_keeps_armed_false() {
+    loom::model(|| {
+        let latch = Arc::new(StartupLatchModel::new());
+
+        let l1 = latch.clone();
+        let t1 = thread::spawn(move || l1.try_start(1, false, true));
+
+        let l2 = latch.clone();
+        let t2 = thread::spawn(move || l2.try_start(2, true, false));
+
+        let r3 = latch.try_start(3, true, true);
+        let r1 = t1.join().unwrap();
+        let r2 = t2.join().unwrap();
+
+        if r2 == START_ALREADY_RUNNING && r3 == START_ALREADY_RUNNING {
+            assert_eq!(r1, START_PRE_INSTALL_ERR);
+            assert!(!latch.runtime_ready.load(Ordering::Acquire));
+            assert!(!latch.armed.load(Ordering::Acquire));
+
+            assert_eq!(latch.try_start(99, true, true), START_OK);
+            assert!(latch.armed.load(Ordering::Acquire));
+            assert_eq!(latch.try_start(100, true, true), START_ALREADY_RUNNING);
+        } else {
+            assert_eq!(latch.runtime_publishes.load(Ordering::Acquire), 1);
+            assert!(latch.runtime_ready.load(Ordering::Acquire));
+            assert_eq!(latch.try_start(99, true, true), START_ALREADY_RUNNING);
+            match (r2, r3) {
+                (START_ACTIVATE_FAILED_LATCHED, START_ALREADY_RUNNING) => {
+                    assert!(!latch.armed.load(Ordering::Acquire));
+                }
+                (START_ALREADY_RUNNING, START_OK) => {
+                    assert!(latch.armed.load(Ordering::Acquire));
+                }
+                other => panic!("unexpected (r2, r3) outcome: {other:?}"),
+            }
+        }
     });
 }
 
@@ -331,6 +366,7 @@ fn loom_ce8_concurrent_start_single_winner_and_once_runtime_publish() {
 fn loom_ce8_negative_control_resetting_started_after_publish_is_caught() {
     loom::model(|| {
         let latch = Arc::new(StartupLatchModel::new());
+
         let l1 = latch.clone();
         let t1 = thread::spawn(move || {
             if l1
@@ -344,6 +380,7 @@ fn loom_ce8_negative_control_resetting_started_after_publish_is_caught() {
                 l1.started.store(false, Ordering::Release);
             }
         });
+
         let _ = latch.try_start(2, true, true);
         t1.join().unwrap();
     });

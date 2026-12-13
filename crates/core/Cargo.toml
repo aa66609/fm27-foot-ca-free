@@ -3,6 +3,6 @@ name = "fm27-foot-ca-core"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "FM27 Foot-Free CA core configuration parser, F2-CliffSafe decision math, and bit-exact RCA/allocator helpers"
+description = "FM27 Foot-Free CA core configuration parser, F2-CliffSafe decision math, pure runtime policy, and verified build profiles"
 
 [dependencies]

@@ -13,7 +13,7 @@ all input binaries.
 Examples:
     python3 scripts/discover-profile.py "/path/to/game_plugin.dll"
     python3 scripts/discover-profile.py "/path/to/game_plugin.dll" \\
-        --verify-against crates/native-hook/src/profiles.rs
+        --verify-against crates/core/src/profiles.rs
     python3 scripts/discover-profile.py "/path/to/game_plugin.dll" --json
 """
 

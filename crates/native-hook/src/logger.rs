@@ -1,4 +1,4 @@
-//! Thread-safe UTF-8 file logger (`FM27FootCaFree.log`).
+//! Thread-safe UTF-8 file logger (`FM27FootCaFree.log`) with `PoisonError` recovery (`CE-11`).
 
 use std::fs::OpenOptions;
 use std::io::Write;
@@ -97,4 +97,39 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
     let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
     let m = (if mp < 10 { mp + 3 } else { mp - 9 }) as u32;
     (y + i64::from(m <= 2), m, d)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn civil_from_days_matches_known_utc_dates_and_leap_years() {
+        assert_eq!(civil_from_days(0), (1970, 1, 1));
+        assert_eq!(civil_from_days(10_957), (2000, 1, 1));
+        assert_eq!(civil_from_days(11_016), (2000, 2, 29));
+        assert_eq!(civil_from_days(19_782), (2024, 2, 29));
+        assert_eq!(civil_from_days(-1), (1969, 12, 31));
+    }
+
+    #[test]
+    fn logger_recovers_from_poisoned_mutex_ce11() {
+        let dir =
+            std::env::temp_dir().join(format!("fm27_foot_ca_logger_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let log_path = dir.join("poison.log");
+        let log = Logger::new(log_path.clone());
+
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _g = log.lock.lock().unwrap();
+            panic!("intentional logger poison");
+        }));
+        assert!(log.lock.is_poisoned());
+
+        log.info("recovered after poison");
+        let text = std::fs::read_to_string(&log_path).expect("log written");
+        assert!(text.contains("[INFO] recovered after poison"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

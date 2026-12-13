@@ -43,9 +43,9 @@ jobs:
           cargo fmt --all --check
           cargo fmt --manifest-path verification/Cargo.toml --all --check
 
-      - name: Run core & verification Clippy lint gate
+      - name: Run workspace & verification Clippy lint gate
         run: |
-          cargo clippy -p fm27-foot-ca-core --all-targets --locked -- -D warnings
+          cargo clippy --workspace --all-targets --locked -- -D warnings
           cargo clippy --manifest-path verification/Cargo.toml --all-targets --locked -- -D warnings
 
       - name: Run formal verification suite (proptest, proptest-state-machine & loom)
@@ -83,10 +83,10 @@ jobs:
           }
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Run Windows core Clippy lint gate
+      - name: Run Windows workspace Clippy lint gate
         shell: powershell
         run: |
-          cargo clippy -p fm27-foot-ca-core --all-targets --locked -- -D warnings
+          cargo clippy --workspace --all-targets --locked -- -D warnings
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Run single-pass release test, build and packaging

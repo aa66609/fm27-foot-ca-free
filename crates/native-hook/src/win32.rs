@@ -1,5 +1,21 @@
 //! Zero-dependency Windows memory safety guards (`VirtualQuery`), PE validation,
-//! thread-quiesced code patching, and module lookup.
+//! thread-quiesced code patching (`B2`, `CE-2`, `F-03`, `F-12`), and module lookup.
+
+/// Minimum valid Win64 user-mode virtual address (64 KiB null-guard reservation).
+pub const MIN_VALID_USER_ADDR: usize = 0x10000;
+
+#[cfg_attr(not(windows), allow(dead_code))]
+mod page {
+    pub const NOACCESS: u32 = 0x01;
+    pub const READONLY: u32 = 0x02;
+    pub const READWRITE: u32 = 0x04;
+    pub const WRITECOPY: u32 = 0x08;
+    pub const EXECUTE: u32 = 0x10;
+    pub const EXECUTE_READ: u32 = 0x20;
+    pub const EXECUTE_READWRITE: u32 = 0x40;
+    pub const EXECUTE_WRITECOPY: u32 = 0x80;
+    pub const GUARD: u32 = 0x100;
+}
 
 #[cfg(windows)]
 mod ffi {
@@ -8,23 +24,17 @@ mod ffi {
     pub const MEM_COMMIT: u32 = 0x1000;
     pub const MEM_RESERVE: u32 = 0x2000;
     pub const MEM_RELEASE: u32 = 0x8000;
-
-    pub const PAGE_NOACCESS: u32 = 0x01;
-    pub const PAGE_READONLY: u32 = 0x02;
-    pub const PAGE_READWRITE: u32 = 0x04;
-    pub const PAGE_WRITECOPY: u32 = 0x08;
-    pub const PAGE_EXECUTE: u32 = 0x10;
-    pub const PAGE_EXECUTE_READ: u32 = 0x20;
-    pub const PAGE_EXECUTE_READWRITE: u32 = 0x40;
-    pub const PAGE_EXECUTE_WRITECOPY: u32 = 0x80;
-    pub const PAGE_GUARD: u32 = 0x100;
-
     pub const TH32CS_SNAPTHREAD: u32 = 0x0000_0004;
     pub const INVALID_HANDLE_VALUE: *mut c_void = (-1isize) as *mut c_void;
     pub const THREAD_SUSPEND_RESUME: u32 = 0x0002;
     pub const THREAD_GET_CONTEXT: u32 = 0x0008;
     pub const THREAD_QUERY_INFORMATION: u32 = 0x0400;
+    pub const SYNCHRONIZE: u32 = 0x0010_0000;
     pub const CONTEXT_CONTROL: u32 = 0x0010_0001;
+    pub const ERROR_ACCESS_DENIED: u32 = 5;
+    pub const ERROR_NO_MORE_FILES: u32 = 18;
+    pub const ERROR_INVALID_PARAMETER: u32 = 87;
+    pub const WAIT_OBJECT_0: u32 = 0;
 
     #[repr(C)]
     #[derive(Clone, Copy)]
@@ -105,8 +115,17 @@ mod ffi {
         pub fn SuspendThread(h_thread: *mut c_void) -> u32;
         pub fn ResumeThread(h_thread: *mut c_void) -> u32;
         pub fn GetThreadContext(h_thread: *mut c_void, lp_context: *mut ContextAmd64) -> i32;
+        pub fn WaitForSingleObject(h_handle: *mut c_void, dw_milliseconds: u32) -> u32;
         pub fn CloseHandle(h_object: *mut c_void) -> i32;
     }
+}
+
+/// Required page-protection capability for [`is_range_accessible`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MemAccess {
+    Read,
+    Write,
+    Exec,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -116,225 +135,118 @@ pub struct PeIdentity {
     pub size_of_image: u32,
 }
 
+/// Evaluates Win32 page-protection bits for `access`, rejecting `PAGE_GUARD` and `PAGE_NOACCESS`.
 #[inline]
-pub fn is_readable_protect(protect: u32) -> bool {
+#[cfg_attr(not(windows), allow(dead_code))]
+pub const fn is_protect_accessible(protect: u32, access: MemAccess) -> bool {
+    if (protect & (page::GUARD | page::NOACCESS)) != 0 {
+        return false;
+    }
+    let base = protect & 0xFF;
+    match access {
+        MemAccess::Read => matches!(
+            base,
+            page::READONLY
+                | page::READWRITE
+                | page::WRITECOPY
+                | page::EXECUTE_READ
+                | page::EXECUTE_READWRITE
+                | page::EXECUTE_WRITECOPY
+        ),
+        MemAccess::Write => matches!(
+            base,
+            page::READWRITE | page::WRITECOPY | page::EXECUTE_READWRITE | page::EXECUTE_WRITECOPY
+        ),
+        MemAccess::Exec => matches!(
+            base,
+            page::EXECUTE | page::EXECUTE_READ | page::EXECUTE_READWRITE | page::EXECUTE_WRITECOPY
+        ),
+    }
+}
+
+/// Checks across all covered regions via `VirtualQuery` that `[addr, addr + len)` is committed
+/// memory with the requested [`MemAccess`] and neither `PAGE_GUARD` nor `PAGE_NOACCESS`.
+pub fn is_range_accessible(addr: usize, len: usize, access: MemAccess) -> bool {
+    if addr < MIN_VALID_USER_ADDR || len == 0 {
+        return false;
+    }
+    let Some(end) = addr.checked_add(len) else {
+        return false;
+    };
     #[cfg(windows)]
     {
-        if (protect & (ffi::PAGE_GUARD | ffi::PAGE_NOACCESS)) != 0 {
-            return false;
+        let mut cur = addr;
+        while cur < end {
+            let mut mbi: ffi::MemoryBasicInformation = unsafe { std::mem::zeroed() };
+            let ret = unsafe {
+                ffi::VirtualQuery(cur as *const _, &mut mbi, std::mem::size_of_val(&mbi))
+            };
+            if ret == 0
+                || mbi.state != ffi::MEM_COMMIT
+                || !is_protect_accessible(mbi.protect, access)
+            {
+                return false;
+            }
+            let region_end = (mbi.base_address as usize).saturating_add(mbi.region_size);
+            if region_end <= cur {
+                return false;
+            }
+            cur = region_end;
         }
-        let base = protect & 0xFF;
-        matches!(
-            base,
-            ffi::PAGE_READONLY
-                | ffi::PAGE_READWRITE
-                | ffi::PAGE_WRITECOPY
-                | ffi::PAGE_EXECUTE_READ
-                | ffi::PAGE_EXECUTE_READWRITE
-                | ffi::PAGE_EXECUTE_WRITECOPY
-        )
+        true
     }
     #[cfg(not(windows))]
     {
-        protect != 0
+        let _ = (end, access);
+        true
     }
 }
 
 #[inline]
-pub fn is_writable_protect(protect: u32) -> bool {
-    #[cfg(windows)]
-    {
-        if (protect & (ffi::PAGE_GUARD | ffi::PAGE_NOACCESS)) != 0 {
-            return false;
-        }
-        let base = protect & 0xFF;
-        matches!(
-            base,
-            ffi::PAGE_READWRITE
-                | ffi::PAGE_WRITECOPY
-                | ffi::PAGE_EXECUTE_READWRITE
-                | ffi::PAGE_EXECUTE_WRITECOPY
-        )
-    }
-    #[cfg(not(windows))]
-    {
-        protect != 0
-    }
-}
-
-#[inline]
-pub fn is_executable_protect(protect: u32) -> bool {
-    #[cfg(windows)]
-    {
-        if (protect & (ffi::PAGE_GUARD | ffi::PAGE_NOACCESS)) != 0 {
-            return false;
-        }
-        let base = protect & 0xFF;
-        matches!(
-            base,
-            ffi::PAGE_EXECUTE
-                | ffi::PAGE_EXECUTE_READ
-                | ffi::PAGE_EXECUTE_READWRITE
-                | ffi::PAGE_EXECUTE_WRITECOPY
-        )
-    }
-    #[cfg(not(windows))]
-    {
-        protect != 0
-    }
-}
-
-/// Checks via `VirtualQuery` that `[addr, addr + len)` is committed & readable (permits stack/heap).
 pub fn is_range_readable(addr: usize, len: usize) -> bool {
-    if addr < 0x10000 || len == 0 {
-        return false;
-    }
-    let Some(end) = addr.checked_add(len) else {
-        return false;
-    };
-    #[cfg(windows)]
-    {
-        let mut cur = addr;
-        while cur < end {
-            let mut mbi: ffi::MemoryBasicInformation = unsafe { std::mem::zeroed() };
-            let ret = unsafe {
-                ffi::VirtualQuery(
-                    cur as *const _,
-                    &mut mbi,
-                    std::mem::size_of::<ffi::MemoryBasicInformation>(),
-                )
-            };
-            if ret == 0 || mbi.state != ffi::MEM_COMMIT || !is_readable_protect(mbi.protect) {
-                return false;
-            }
-            let region_end = (mbi.base_address as usize).saturating_add(mbi.region_size);
-            if region_end <= cur {
-                return false;
-            }
-            cur = region_end;
-        }
-        true
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = end;
-        true
-    }
+    is_range_accessible(addr, len, MemAccess::Read)
 }
 
-/// Checks via `VirtualQuery` that `[addr, addr + len)` is committed & writable.
+#[inline]
 pub fn is_range_writable(addr: usize, len: usize) -> bool {
-    if addr < 0x10000 || len == 0 {
-        return false;
-    }
-    let Some(end) = addr.checked_add(len) else {
-        return false;
-    };
-    #[cfg(windows)]
-    {
-        let mut cur = addr;
-        while cur < end {
-            let mut mbi: ffi::MemoryBasicInformation = unsafe { std::mem::zeroed() };
-            let ret = unsafe {
-                ffi::VirtualQuery(
-                    cur as *const _,
-                    &mut mbi,
-                    std::mem::size_of::<ffi::MemoryBasicInformation>(),
-                )
-            };
-            if ret == 0 || mbi.state != ffi::MEM_COMMIT || !is_writable_protect(mbi.protect) {
-                return false;
-            }
-            let region_end = (mbi.base_address as usize).saturating_add(mbi.region_size);
-            if region_end <= cur {
-                return false;
-            }
-            cur = region_end;
-        }
-        true
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = end;
-        true
-    }
+    is_range_accessible(addr, len, MemAccess::Write)
 }
 
-/// Checks across all covered regions that `[addr, addr + len)` is committed executable memory
-/// (`PAGE_EXECUTE*`) and not guarded (`PAGE_GUARD`) or inaccessible (`PAGE_NOACCESS`).
+#[inline]
+#[cfg_attr(not(windows), allow(dead_code))]
 pub fn is_range_executable(addr: usize, len: usize) -> bool {
-    if addr < 0x10000 || len == 0 {
-        return false;
-    }
-    let Some(end) = addr.checked_add(len) else {
-        return false;
-    };
-    #[cfg(windows)]
-    {
-        let mut cur = addr;
-        while cur < end {
-            let mut mbi: ffi::MemoryBasicInformation = unsafe { std::mem::zeroed() };
-            let ret = unsafe {
-                ffi::VirtualQuery(
-                    cur as *const _,
-                    &mut mbi,
-                    std::mem::size_of::<ffi::MemoryBasicInformation>(),
-                )
-            };
-            if ret == 0 || mbi.state != ffi::MEM_COMMIT || !is_executable_protect(mbi.protect) {
-                return false;
-            }
-            let region_end = (mbi.base_address as usize).saturating_add(mbi.region_size);
-            if region_end <= cur {
-                return false;
-            }
-            cur = region_end;
-        }
-        true
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = end;
-        true
-    }
+    is_range_accessible(addr, len, MemAccess::Exec)
 }
 
 #[cfg(windows)]
 pub fn find_module_base(name: &str) -> Option<usize> {
     let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
     let h = unsafe { ffi::GetModuleHandleW(wide.as_ptr()) };
-    if h.is_null() { None } else { Some(h as usize) }
+    (!h.is_null()).then_some(h as usize)
 }
 
-#[cfg(not(windows))]
-pub fn find_module_base(_name: &str) -> Option<usize> {
-    None
-}
-
-/// Reads PE32+ `TimeDateStamp` and `SizeOfImage` from a loaded module base.
+/// Reads PE32+ `TimeDateStamp` and `SizeOfImage` from a loaded module base (`CE-5` checked math).
+#[cfg_attr(not(windows), allow(dead_code))]
 pub fn read_pe_identity(base: usize) -> Option<PeIdentity> {
     if !is_range_readable(base, 0x1000) {
         return None;
     }
-    let magic = unsafe { std::ptr::read_unaligned(base as *const u16) };
-    if magic != 0x5A4D {
+    if unsafe { std::ptr::read_unaligned(base as *const u16) } != 0x5A4D {
         return None;
     }
-    let pe_off = unsafe { std::ptr::read_unaligned((base + 0x3C) as *const u32) } as usize;
-    if pe_off > 0x4000 || !is_range_readable(base + pe_off, 0x80) {
+    let pe_off =
+        unsafe { std::ptr::read_unaligned(base.checked_add(0x3C)? as *const u32) } as usize;
+    let pe_hdr = base.checked_add(pe_off)?;
+    if pe_off > 0x4000 || !is_range_readable(pe_hdr, 0x80) {
         return None;
     }
-    let sig = unsafe { std::ptr::read_unaligned((base + pe_off) as *const u32) };
-    if sig != 0x0000_4550 {
+    if unsafe { std::ptr::read_unaligned(pe_hdr as *const u32) } != 0x0000_4550
+        || unsafe { std::ptr::read_unaligned(pe_hdr.checked_add(24)? as *const u16) } != 0x020B
+    {
         return None;
     }
-    let opt_magic = unsafe { std::ptr::read_unaligned((base + pe_off + 24) as *const u16) };
-    if opt_magic != 0x020B {
-        return None;
-    }
-    let time_date_stamp = unsafe { std::ptr::read_unaligned((base + pe_off + 8) as *const u32) };
-    let size_of_image =
-        unsafe { std::ptr::read_unaligned((base + pe_off + 24 + 56) as *const u32) };
+    let time_date_stamp = unsafe { std::ptr::read_unaligned(pe_hdr.checked_add(8)? as *const u32) };
+    let size_of_image = unsafe { std::ptr::read_unaligned(pe_hdr.checked_add(80)? as *const u32) };
     Some(PeIdentity {
         base,
         time_date_stamp,
@@ -342,7 +254,6 @@ pub fn read_pe_identity(base: usize) -> Option<PeIdentity> {
     })
 }
 
-/// Allocates a private committed page (`PAGE_READWRITE`) for building an executable trampoline.
 #[cfg(windows)]
 pub fn alloc_rw_page(size: usize) -> Option<*mut u8> {
     let ptr = unsafe {
@@ -350,22 +261,17 @@ pub fn alloc_rw_page(size: usize) -> Option<*mut u8> {
             std::ptr::null(),
             size,
             ffi::MEM_COMMIT | ffi::MEM_RESERVE,
-            ffi::PAGE_READWRITE,
+            page::READWRITE,
         )
     };
-    if ptr.is_null() {
-        None
-    } else {
-        Some(ptr as *mut u8)
-    }
+    (!ptr.is_null()).then_some(ptr as *mut u8)
 }
 
 #[cfg(windows)]
 pub unsafe fn make_page_rx(ptr: *mut u8, size: usize) -> bool {
     let mut old = 0u32;
     let ok =
-        unsafe { ffi::VirtualProtect(ptr as *const _, size, ffi::PAGE_EXECUTE_READ, &mut old) }
-            != 0;
+        unsafe { ffi::VirtualProtect(ptr as *const _, size, page::EXECUTE_READ, &mut old) } != 0;
     if ok {
         unsafe {
             let _ = ffi::FlushInstructionCache(ffi::GetCurrentProcess(), ptr as *const _, size);
@@ -383,46 +289,30 @@ pub unsafe fn free_page(ptr: *mut u8) {
     }
 }
 
-/// No-allocation code patch helper safe to execute while sibling threads are suspended.
+/// No-allocation code patch helper.
 ///
-/// Writes tail bytes `[2..len]` FIRST, issues a full memory fence, then publishes the leading
-/// 2 bytes `[0..2]` as a single aligned `u16` store (`FF 25` or prologue opcode) before restoring
-/// original protection and flushing the instruction cache.
+/// # Safety
+/// MUST only be invoked inside [`with_quiesced_threads`] while all sibling threads are suspended
+/// with `Rip` verified outside `[addr, addr + bytes.len())` (`CE-2`).
 #[cfg(windows)]
 pub unsafe fn patch_code_bytes_no_alloc(addr: usize, bytes: &[u8]) -> Result<(), u32> {
     use std::sync::atomic::{Ordering, fence};
 
     let mut old_protect = 0u32;
-    let ok = unsafe {
+    if unsafe {
         ffi::VirtualProtect(
             addr as *const _,
             bytes.len(),
-            ffi::PAGE_EXECUTE_READWRITE,
+            page::EXECUTE_READWRITE,
             &mut old_protect,
         )
-    };
-    if ok == 0 {
+    } == 0
+    {
         return Err(unsafe { ffi::GetLastError() });
     }
-
     let dst = addr as *mut u8;
-    if bytes.len() >= 2 {
-        // Publish operand / tail bytes BEFORE opcode bytes `[0..2]`.
-        for (i, &b) in bytes.iter().enumerate().skip(2) {
-            unsafe { std::ptr::write_volatile(dst.add(i), b) };
-        }
-        fence(Ordering::SeqCst);
-        if (addr & 1) == 0 {
-            let head = u16::from_le_bytes([bytes[0], bytes[1]]);
-            unsafe { std::ptr::write_volatile(addr as *mut u16, head) };
-        } else {
-            unsafe {
-                std::ptr::write_volatile(dst.add(1), bytes[1]);
-                std::ptr::write_volatile(dst, bytes[0]);
-            }
-        }
-    } else if bytes.len() == 1 {
-        unsafe { std::ptr::write_volatile(dst, bytes[0]) };
+    for (i, &b) in bytes.iter().enumerate() {
+        unsafe { std::ptr::write_volatile(dst.add(i), b) };
     }
     fence(Ordering::SeqCst);
 
@@ -435,60 +325,199 @@ pub unsafe fn patch_code_bytes_no_alloc(addr: usize, bytes: &[u8]) -> Result<(),
 }
 
 #[cfg(windows)]
-struct SuspendedThreadsGuard {
-    handles: Vec<*mut std::ffi::c_void>,
-    suspended: Vec<*mut std::ffi::c_void>,
-}
+mod quiesce {
+    use super::ffi;
+    use crate::logger;
+    use std::ffi::c_void;
+    use std::sync::Mutex;
 
-#[cfg(windows)]
-impl Drop for SuspendedThreadsGuard {
-    fn drop(&mut self) {
-        // Resume all suspended sibling threads in reverse order BEFORE closing handles.
-        for &h in self.suspended.iter().rev() {
-            unsafe {
-                let _ = ffi::ResumeThread(h);
-            }
-        }
-        for &h in &self.handles {
-            unsafe {
-                let _ = ffi::CloseHandle(h);
+    const INITIAL_THREAD_CAP: usize = 2_048;
+    const MAX_PASSES: usize = 8;
+    const MAX_ATTEMPTS: usize = 50;
+
+    static SERIAL_LOCK: Mutex<()> = Mutex::new(());
+
+    #[derive(Clone, Copy)]
+    enum QuiesceErr {
+        Snapshot(u32),
+        Enum(u32),
+        Open(u32, u32),
+        Suspend(u32, u32),
+        Context(u32, u32),
+    }
+
+    impl QuiesceErr {
+        fn into_string(self) -> String {
+            match self {
+                Self::Snapshot(e) => format!("CreateToolhelp32Snapshot failed (err={e})"),
+                Self::Enum(e) => format!("Thread32First/Next enumeration failed (err={e})"),
+                Self::Open(tid, e) => {
+                    format!("OpenThread(tid={tid}) failed during quiesce (err={e})")
+                }
+                Self::Suspend(tid, e) => {
+                    format!("SuspendThread(tid={tid}) failed on active thread (err={e})")
+                }
+                Self::Context(tid, e) => {
+                    format!("GetThreadContext(tid={tid}) failed on active thread (err={e})")
+                }
             }
         }
     }
-}
 
-/// Suspends all sibling threads of the current process, verifies via `GetThreadContext` that no
-/// suspended thread has `Rip` inside any `(start, len)` patch range, runs `f` with ZERO heap
-/// allocations while threads are suspended, and resumes all sibling threads on exit.
-#[cfg(windows)]
-pub fn with_quiesced_threads<T, F>(ranges: &[(usize, usize)], mut f: F) -> Result<T, String>
-where
-    F: FnMut() -> T,
-{
-    const MAX_ATTEMPTS: usize = 50;
-    let pid = unsafe { ffi::GetCurrentProcessId() };
-    let cur_tid = unsafe { ffi::GetCurrentThreadId() };
+    /// Pre-allocated RAII guard tracking suspended & access-denied sibling threads with ZERO
+    /// heap allocations while ANY sibling thread is suspended (`B2`, `F-03`, `F-12`).
+    struct Guard {
+        tids: Vec<u32>,
+        handles: Vec<*mut c_void>,
+        skipped_tids: Vec<u32>,
+    }
 
-    for _attempt in 0..MAX_ATTEMPTS {
-        // Step 1 (all threads running): snapshot & open sibling thread handles with pre-allocated capacity.
-        let snap = unsafe { ffi::CreateToolhelp32Snapshot(ffi::TH32CS_SNAPTHREAD, 0) };
-        if snap == ffi::INVALID_HANDLE_VALUE || snap.is_null() {
-            return Err(format!(
-                "CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD) failed (err={})",
-                unsafe { ffi::GetLastError() }
-            ));
+    impl Guard {
+        fn with_capacity(cap: usize) -> Self {
+            Self {
+                tids: Vec::with_capacity(cap),
+                handles: Vec::with_capacity(cap),
+                skipped_tids: Vec::with_capacity(cap.clamp(16, 256)),
+            }
         }
 
-        let mut tids = Vec::with_capacity(64);
-        let mut te: ffi::ThreadEntry32 = unsafe { std::mem::zeroed() };
-        te.dw_size = std::mem::size_of::<ffi::ThreadEntry32>() as u32;
-        if unsafe { ffi::Thread32First(snap, &mut te) } != 0 {
-            loop {
-                if te.th32_owner_process_id == pid && te.th32_thread_id != cur_tid {
-                    tids.push(te.th32_thread_id);
+        fn is_tracked(&self, tid: u32) -> bool {
+            self.tids.contains(&tid) || self.skipped_tids.contains(&tid)
+        }
+
+        /// Pushes into pre-allocated capacity ONLY; returns `false` if full (caller resumes all
+        /// threads BEFORE growing so zero heap allocations ever run while suspended!).
+        fn try_push_suspended(&mut self, tid: u32, handle: *mut c_void) -> bool {
+            if self.tids.len() >= self.tids.capacity()
+                || self.handles.len() >= self.handles.capacity()
+            {
+                return false;
+            }
+            self.tids.push(tid);
+            self.handles.push(handle);
+            true
+        }
+
+        /// Records an `ERROR_ACCESS_DENIED` protected thread without allocating while suspended.
+        fn try_push_skipped(&mut self, tid: u32) -> bool {
+            if self.skipped_tids.len() >= self.skipped_tids.capacity() {
+                return false;
+            }
+            self.skipped_tids.push(tid);
+            true
+        }
+    }
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            for &h in self.handles.iter().rev() {
+                unsafe {
+                    let _ = ffi::ResumeThread(h);
                 }
-                te.dw_size = std::mem::size_of::<ffi::ThreadEntry32>() as u32;
+            }
+            for &h in &self.handles {
+                unsafe {
+                    let _ = ffi::CloseHandle(h);
+                }
+            }
+        }
+    }
+
+    enum Step {
+        Converged,
+        RePass,
+        /// Pre-allocated `Guard` capacity reached; resume all threads first, double capacity, retry (`F-03`).
+        GrowAndRetry,
+        /// Sibling thread is mid-`PspExitThread` (`STATUS_THREAD_IS_TERMINATING` -> `ERROR_ACCESS_DENIED`):
+        /// resume all threads to prevent `LdrShutdownThread` loader-lock deadlock, then retry.
+        RetryAfterResume,
+    }
+
+    fn suspend_tid(tid: u32, access: u32, guard: &mut Guard) -> Result<Step, QuiesceErr> {
+        let h = unsafe { ffi::OpenThread(access, 0, tid) };
+        if h.is_null() {
+            let err = unsafe { ffi::GetLastError() };
+            return match err {
+                ffi::ERROR_INVALID_PARAMETER => Ok(Step::RePass),
+                // F-12: Protected Denuvo/system/overlay thread (ACL denies OpenThread) -> skip cleanly
+                // without aborting install_hooks; warn once all sibling threads have been resumed.
+                ffi::ERROR_ACCESS_DENIED => {
+                    if guard.try_push_skipped(tid) {
+                        Ok(Step::Converged)
+                    } else {
+                        Ok(Step::GrowAndRetry)
+                    }
+                }
+                _ => Err(QuiesceErr::Open(tid, err)),
+            };
+        }
+        if unsafe { ffi::SuspendThread(h) } == u32::MAX {
+            let err = unsafe { ffi::GetLastError() };
+            let exited = unsafe { ffi::WaitForSingleObject(h, 0) } == ffi::WAIT_OBJECT_0;
+            unsafe {
+                let _ = ffi::CloseHandle(h);
+            }
+            return if exited {
+                Ok(Step::RePass)
+            } else if err == ffi::ERROR_ACCESS_DENIED {
+                Ok(Step::RetryAfterResume)
+            } else {
+                Err(QuiesceErr::Suspend(tid, err))
+            };
+        }
+        if !guard.try_push_suspended(tid, h) {
+            unsafe {
+                let _ = ffi::ResumeThread(h);
+                let _ = ffi::CloseHandle(h);
+            }
+            return Ok(Step::GrowAndRetry);
+        }
+        Ok(Step::RePass)
+    }
+
+    fn run_pass(pid: u32, cur_tid: u32, guard: &mut Guard) -> Result<Step, QuiesceErr> {
+        let snap = unsafe { ffi::CreateToolhelp32Snapshot(ffi::TH32CS_SNAPTHREAD, 0) };
+        if snap == ffi::INVALID_HANDLE_VALUE || snap.is_null() {
+            return Err(QuiesceErr::Snapshot(unsafe { ffi::GetLastError() }));
+        }
+        let access = ffi::THREAD_SUSPEND_RESUME
+            | ffi::THREAD_GET_CONTEXT
+            | ffi::THREAD_QUERY_INFORMATION
+            | ffi::SYNCHRONIZE;
+        let mut te: ffi::ThreadEntry32 = unsafe { std::mem::zeroed() };
+        te.dw_size = std::mem::size_of_val(&te) as u32;
+        let mut step = Step::Converged;
+        let mut fatal = None;
+
+        if unsafe { ffi::Thread32First(snap, &mut te) } == 0 {
+            fatal = Some(QuiesceErr::Enum(unsafe { ffi::GetLastError() }));
+        } else {
+            loop {
+                let tid = te.th32_thread_id;
+                if te.th32_owner_process_id == pid && tid != cur_tid && !guard.is_tracked(tid) {
+                    match suspend_tid(tid, access, guard) {
+                        Ok(Step::RePass) => step = Step::RePass,
+                        Ok(Step::GrowAndRetry) => {
+                            step = Step::GrowAndRetry;
+                            break;
+                        }
+                        Ok(Step::RetryAfterResume) => {
+                            step = Step::RetryAfterResume;
+                            break;
+                        }
+                        Ok(Step::Converged) => {}
+                        Err(e) => {
+                            fatal = Some(e);
+                            break;
+                        }
+                    }
+                }
+                te.dw_size = std::mem::size_of_val(&te) as u32;
                 if unsafe { ffi::Thread32Next(snap, &mut te) } == 0 {
+                    let err = unsafe { ffi::GetLastError() };
+                    if err != ffi::ERROR_NO_MORE_FILES {
+                        fatal = Some(QuiesceErr::Enum(err));
+                    }
                     break;
                 }
             }
@@ -496,70 +525,170 @@ where
         unsafe {
             let _ = ffi::CloseHandle(snap);
         }
-
-        let access =
-            ffi::THREAD_SUSPEND_RESUME | ffi::THREAD_GET_CONTEXT | ffi::THREAD_QUERY_INFORMATION;
-        let mut handles = Vec::with_capacity(tids.len());
-        for tid in tids {
-            let h = unsafe { ffi::OpenThread(access, 0, tid) };
-            if !h.is_null() {
-                handles.push(h);
-            }
+        match fatal {
+            Some(e) => Err(e),
+            None => Ok(step),
         }
+    }
 
-        // Pre-allocate suspended vector to exact upper bound so ZERO heap allocations occur while suspended.
-        let suspended = Vec::with_capacity(handles.len());
-        let mut guard = SuspendedThreadsGuard { handles, suspended };
-
-        // Step 2 (tight no-alloc quiesced window): suspend siblings and inspect Rip.
-        for i in 0..guard.handles.len() {
-            let h = guard.handles[i];
-            if unsafe { ffi::SuspendThread(h) } != u32::MAX {
-                debug_assert!(guard.suspended.len() < guard.suspended.capacity());
-                guard.suspended.push(h);
-            }
-        }
-
-        let mut conflict = false;
-        for &h in &guard.suspended {
+    fn contexts_clear(guard: &Guard, ranges: &[(usize, usize)]) -> Result<bool, QuiesceErr> {
+        for (&tid, &h) in guard.tids.iter().zip(&guard.handles) {
             let mut ctx: ffi::ContextAmd64 = unsafe { std::mem::zeroed() };
             ctx.context_flags = ffi::CONTEXT_CONTROL;
             if unsafe { ffi::GetThreadContext(h, &mut ctx) } == 0 {
-                conflict = true;
-                break;
+                let err = unsafe { ffi::GetLastError() };
+                if unsafe { ffi::WaitForSingleObject(h, 0) } == ffi::WAIT_OBJECT_0 {
+                    continue;
+                }
+                return if err == ffi::ERROR_ACCESS_DENIED {
+                    Ok(false)
+                } else {
+                    Err(QuiesceErr::Context(tid, err))
+                };
             }
             let rip = ctx.rip as usize;
             if ranges
                 .iter()
-                .any(|&(start, len)| (start..start.saturating_add(len)).contains(&rip))
+                .any(|&(s, len)| (s..s.saturating_add(len)).contains(&rip))
             {
-                conflict = true;
-                break;
+                return Ok(false);
             }
         }
-
-        if !conflict {
-            let out = f();
-            drop(guard);
-            return Ok(out);
-        }
-
-        // A sibling thread had Rip inside a target prologue (or failed context query); resume and retry.
-        drop(guard);
-        std::thread::sleep(std::time::Duration::from_millis(1));
+        Ok(true)
     }
 
-    Err(format!(
-        "failed to quiesce sibling threads outside patch ranges after {MAX_ATTEMPTS} attempts"
-    ))
+    pub(super) fn with_quiesced_threads_with_cap<T, F: FnMut() -> T>(
+        ranges: &[(usize, usize)],
+        initial_cap: usize,
+        mut f: F,
+    ) -> Result<T, String> {
+        let _serial = SERIAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (pid, cur_tid) = unsafe { (ffi::GetCurrentProcessId(), ffi::GetCurrentThreadId()) };
+        let mut cap = initial_cap.max(16);
+
+        for _ in 0..MAX_ATTEMPTS {
+            let mut guard = Guard::with_capacity(cap);
+            let mut converged = false;
+            let mut grow_needed = false;
+            for _ in 0..MAX_PASSES {
+                match run_pass(pid, cur_tid, &mut guard) {
+                    Ok(Step::Converged) => {
+                        converged = true;
+                        break;
+                    }
+                    Ok(Step::RePass) => {}
+                    Ok(Step::GrowAndRetry) => {
+                        grow_needed = true;
+                        break;
+                    }
+                    Ok(Step::RetryAfterResume) => break,
+                    Err(e) => {
+                        drop(guard);
+                        return Err(e.into_string());
+                    }
+                }
+            }
+            if converged {
+                match contexts_clear(&guard, ranges) {
+                    Ok(true) => {
+                        let out = f();
+                        let skipped = guard.skipped_tids.len();
+                        drop(guard);
+                        if skipped > 0 {
+                            logger::warn(&format!(
+                                "Skipped {skipped} protected thread(s) with OpenThread ERROR_ACCESS_DENIED during hook quiesce"
+                            ));
+                        }
+                        return Ok(out);
+                    }
+                    Ok(false) => {}
+                    Err(e) => {
+                        drop(guard);
+                        return Err(e.into_string());
+                    }
+                }
+            }
+            drop(guard);
+            if grow_needed {
+                cap = cap.saturating_mul(2);
+            } else {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        }
+        Err(format!(
+            "failed to quiesce sibling threads to fixed point outside patch ranges after {MAX_ATTEMPTS} attempts"
+        ))
+    }
+
+    pub fn with_quiesced_threads<T, F: FnMut() -> T>(
+        ranges: &[(usize, usize)],
+        f: F,
+    ) -> Result<T, String> {
+        with_quiesced_threads_with_cap(ranges, INITIAL_THREAD_CAP, f)
+    }
 }
 
-#[cfg(all(test, windows))]
+#[cfg(windows)]
+pub use quiesce::with_quiesced_threads;
+
+#[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+    #[test]
+    fn protect_flags_and_range_bounds_match_win32_contract() {
+        for p in [
+            page::READONLY,
+            page::READWRITE,
+            page::WRITECOPY,
+            page::EXECUTE_READ,
+            page::EXECUTE_READWRITE,
+            page::EXECUTE_WRITECOPY,
+        ] {
+            assert!(is_protect_accessible(p, MemAccess::Read));
+            assert!(!is_protect_accessible(p | page::GUARD, MemAccess::Read));
+            assert!(!is_protect_accessible(p | page::NOACCESS, MemAccess::Read));
+        }
+        assert!(!is_protect_accessible(page::EXECUTE, MemAccess::Read));
+        assert!(!is_protect_accessible(page::READONLY, MemAccess::Write));
+        assert!(is_protect_accessible(page::WRITECOPY, MemAccess::Write));
+        assert!(is_protect_accessible(
+            page::EXECUTE_WRITECOPY,
+            MemAccess::Write
+        ));
+        assert!(!is_protect_accessible(page::READWRITE, MemAccess::Exec));
+        assert!(is_protect_accessible(page::EXECUTE, MemAccess::Exec));
+        assert!(!is_protect_accessible(
+            page::EXECUTE_READ | page::GUARD,
+            MemAccess::Exec
+        ));
+
+        assert!(!is_range_readable(0, 8));
+        assert!(!is_range_writable(MIN_VALID_USER_ADDR - 1, 8));
+        assert!(!is_range_readable(MIN_VALID_USER_ADDR, 0));
+        assert!(!is_range_readable(usize::MAX - 4, 8));
+    }
+
+    #[test]
+    fn read_pe_identity_parses_synthetic_pe32_plus_and_rejects_overflow_ce5() {
+        let mut pe = vec![0u8; 0x1000];
+        pe[0..2].copy_from_slice(&0x5A4Du16.to_le_bytes());
+        pe[0x3C..0x40].copy_from_slice(&0x100u32.to_le_bytes());
+        pe[0x100..0x104].copy_from_slice(&0x0000_4550u32.to_le_bytes());
+        pe[0x108..0x10C].copy_from_slice(&0x6B13_2166u32.to_le_bytes());
+        pe[0x118..0x11A].copy_from_slice(&0x020Bu16.to_le_bytes());
+        pe[0x150..0x154].copy_from_slice(&0x17FC_C000u32.to_le_bytes());
+
+        let id = read_pe_identity(pe.as_ptr() as usize).expect("valid synthetic PE32+");
+        assert_eq!(id.time_date_stamp, 0x6B13_2166);
+        assert_eq!(id.size_of_image, 0x17FC_C000);
+
+        pe[0x3C..0x40].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(read_pe_identity(pe.as_ptr() as usize).is_none());
+        assert!(read_pe_identity(usize::MAX - 0x20).is_none());
+    }
+
+    #[cfg(windows)]
     #[test]
     fn win64_structs_match_abi_and_validate_heap() {
         assert_eq!(std::mem::size_of::<ffi::MemoryBasicInformation>(), 48);
@@ -569,49 +698,50 @@ mod tests {
         assert_eq!(std::mem::offset_of!(ffi::ContextAmd64, context_flags), 0x30);
         assert_eq!(std::mem::offset_of!(ffi::ContextAmd64, rip), 0xF8);
 
-        let buf = vec![42u8; 64];
+        let buf = Box::new([42u8; 64]);
         assert!(is_range_readable(buf.as_ptr() as usize, 64));
         assert!(is_range_writable(buf.as_ptr() as usize, 64));
         assert!(!is_range_executable(buf.as_ptr() as usize, 64));
-        assert!(!is_range_readable(0, 8));
-        assert!(!is_range_writable(0x100, 8));
-        assert!(!is_executable_protect(
-            ffi::PAGE_EXECUTE_READ | ffi::PAGE_GUARD
-        ));
     }
 
+    #[cfg(windows)]
     #[test]
-    fn quiesced_threads_suspends_sibling_reads_rip_and_resumes_cleanly() {
+    fn quiesced_threads_reaches_fixed_point_grows_capacity_safely_and_resumes_cleanly_f03() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
         let stop = Arc::new(AtomicBool::new(false));
-        let ticks = Arc::new(AtomicU64::new(0));
-        let stop_bg = Arc::clone(&stop);
-        let ticks_bg = Arc::clone(&ticks);
-
-        let bg = std::thread::spawn(move || {
-            while !stop_bg.load(Ordering::Relaxed) {
-                ticks_bg.fetch_add(1, Ordering::Relaxed);
-                std::hint::spin_loop();
-            }
-        });
-
-        // Wait until sibling thread is actively spinning.
-        while ticks.load(Ordering::Relaxed) == 0 {
+        let ready = Arc::new(AtomicU64::new(0));
+        let mut handles = Vec::new();
+        for _ in 0..20 {
+            let (stop_bg, ready_bg) = (Arc::clone(&stop), Arc::clone(&ready));
+            handles.push(std::thread::spawn(move || {
+                ready_bg.fetch_add(1, Ordering::Relaxed);
+                while !stop_bg.load(Ordering::Relaxed) {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+            }));
+        }
+        while ready.load(Ordering::Relaxed) < 20 {
             std::thread::yield_now();
         }
 
-        // Quiesce sibling threads around a dummy unrelated range and assert closure runs cleanly.
         let dummy_page = alloc_rw_page(4096).expect("alloc dummy page");
-        let res = with_quiesced_threads(&[(dummy_page as usize, 19)], || 0x1337u32)
-            .expect("quiesce should succeed cleanly");
+        // Start with initial_cap=16 < 20 threads to exercise resume-then-double growth (`F-03`)!
+        let res =
+            quiesce::with_quiesced_threads_with_cap(&[(dummy_page as usize, 19)], 16, || 0x1337u32)
+                .expect("quiesce should grow capacity after resume and reach fixed point");
         assert_eq!(res, 0x1337u32);
 
-        // Verify sibling thread resumed and continues making progress.
-        let before = ticks.load(Ordering::Relaxed);
-        while ticks.load(Ordering::Relaxed) == before {
-            std::thread::yield_now();
-        }
+        // Also verify default entry point succeeds cleanly.
+        let res2 = with_quiesced_threads(&[(dummy_page as usize, 19)], || 0xBEEFu32)
+            .expect("default quiesce must succeed");
+        assert_eq!(res2, 0xBEEFu32);
+
         stop.store(true, Ordering::Relaxed);
-        bg.join().expect("sibling thread must join cleanly");
+        for h in handles {
+            h.join().expect("sibling thread must join cleanly");
+        }
         unsafe { free_page(dummy_page) };
     }
 }

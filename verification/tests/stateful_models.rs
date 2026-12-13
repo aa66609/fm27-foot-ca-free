@@ -1,90 +1,36 @@
-//! `proptest-state-machine` shrinking protocol models for the `+0x1B8` `TempModFootGuard`
-//! fail-closed lifecycle (`A3`, `F-01`) and `HotFootCaConfig` file watcher (`M2`, `CE-4`, `34feedf`).
+//! `proptest-state-machine` stateful model-based tests with automatic shrinking.
+//!
+//! 1. **Fail-Closed `TempModFootGuard` & `+0x1B8` Strip Model (`A3`, `CE-7`, `F-01`)**:
+//!    Drives real `fm27_foot_ca_core::policy` helpers across arbitrary transitions, proving
+//!    zero overflow (`delta = i8::MIN`), exact first-match semantics (`0x1817bc3b5`, incl. `delta == 0`),
+//!    exact Drop restoration, and **fail-closed ZERO mutations** whenever `byte_len > 256` (`F-01`).
+//!
+//! 2. **`HotFootCaConfig` File Watcher Model (`M2`, `CE-4`, `F-04`, `F-11`, `34feedf`, `A2`)**:
+//!    Drives real `fm27_foot_ca_core::{pack_config, unpack_config, policy::fnv1a_64}` across
+//!    `{WriteValid, WriteSameLenSameMtime, WriteInvalidSyntax, SimulateSharingViolation,
+//!    DeleteFile, SimulateTransientIoErr, ClearFaults, Poll}` — proving `M2` lock retry, `CE-4`/`F-04`
+//!    same-mtime reload up to 64 KiB, `F-11` ErrorKind-aware warnings, and `34feedf` isolation.
 
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use fm27_foot_ca_core::math::{
     ATTR_BLOCK_LEN, ATTR_IDX_LEFT_FOOT, ATTR_IDX_RIGHT_FOOT, BPD_ATTRS_OFFSET, BPD_SIZE,
+    POS_SLOT_COUNT,
 };
-use fm27_foot_ca_core::{FootCaConfig, FootCaMode, FootCaScope};
+use fm27_foot_ca_core::policy::{
+    TEMP_MOD_MAX_BYTES, TEMP_MOD_MAX_ENTRIES, TempModEntry, decode_temp_mod_entry,
+    encode_temp_mod_entry, fnv1a_64, is_foot_temp_mod_slot, strip_non_foot_temp_mods,
+    strip_non_foot_temp_mods_in_bpd, temp_mod_entry_count,
+};
+use fm27_foot_ca_core::{
+    FootCaConfig, FootCaMode, FootCaScope, MAX_WEAK_FOOT_RATING, MIN_WEAK_FOOT_RATING, WeakFootCap,
+    pack_config, unpack_config,
+};
 use proptest::prelude::*;
 use proptest_state_machine::{ReferenceStateMachine, StateMachineTest, prop_state_machine};
 
-const POS_SLOT_COUNT: usize = 15;
-const TEMP_MOD_MAX_ENTRIES: usize = 128;
-const TEMP_MOD_MAX_BYTES: usize = TEMP_MOD_MAX_ENTRIES * 2;
-
-#[inline]
-const fn encode_temp_mod_entry(slot: u8, delta: i8) -> u16 {
-    (slot as u16) | (((delta as u8) as u16) << 8)
-}
-
-#[inline]
-const fn decode_temp_mod_entry(raw: u16) -> (u8, i8) {
-    ((raw & 0xFF) as u8, (raw >> 8) as u8 as i8)
-}
-
-#[inline]
-const fn is_foot_slot(slot: u8) -> bool {
-    let idx = slot as usize;
-    idx == ATTR_IDX_LEFT_FOOT || idx == ATTR_IDX_RIGHT_FOOT
-}
-
-#[inline]
-const fn fnv1a_64_model(bytes: &[u8]) -> u64 {
-    let mut hash = 0xcbf2_9ce4_8422_2325u64;
-    let mut i = 0;
-    while i < bytes.len() {
-        hash ^= bytes[i] as u64;
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-        i += 1;
-    }
-    hash
-}
-
-#[inline]
-const fn pack_cfg_model(cfg: FootCaConfig) -> u32 {
-    let mode_bits = match cfg.mode {
-        FootCaMode::Off => 0,
-        FootCaMode::Observe => 1,
-        FootCaMode::Mild => 2,
-        FootCaMode::Full => 3,
-        FootCaMode::Custom(v) => 4 | ((v as u32) << 8),
-    };
-    let scope_bits = match cfg.scope {
-        FootCaScope::Global => 0,
-        FootCaScope::HumanClub => 1 << 16,
-    };
-    mode_bits | scope_bits
-}
-
-#[inline]
-const fn unpack_cfg_model(packed: u32) -> FootCaConfig {
-    let mode = match packed & 0xFF {
-        0 => FootCaMode::Off,
-        1 => FootCaMode::Observe,
-        2 => FootCaMode::Mild,
-        3 => FootCaMode::Full,
-        4 => {
-            let v = ((packed >> 8) & 0xFF) as u8;
-            if v >= 1 && v <= 20 {
-                FootCaMode::Custom(v)
-            } else {
-                FootCaMode::Off
-            }
-        }
-        _ => FootCaMode::Off,
-    };
-    let scope = if ((packed >> 16) & 1) != 0 {
-        FootCaScope::HumanClub
-    } else {
-        FootCaScope::Global
-    };
-    FootCaConfig { mode, scope }
-}
-
 // ============================================================================
-// State Machine 1: Fail-Closed TempModFootGuard Protocol Model (A3, F-01)
+// State Machine 1: Fail-Closed TempModFootGuard & +0x1B8 Strip Model (A3, F-01)
 // ============================================================================
 
 #[derive(Clone, Debug)]
@@ -163,11 +109,11 @@ fn oracle_strip_non_foot(orig: &[i8; ATTR_BLOCK_LEN], entries: &[u16]) -> [i8; A
             .iter()
             .copied()
             .map(decode_temp_mod_entry)
-            .find(|&(s, _)| usize::from(s) == slot);
-        if let Some((_, delta)) = first
-            && delta != 0
+            .find(|e| usize::from(e.slot) == slot);
+        if let Some(entry) = first
+            && entry.delta != 0
         {
-            out[slot] = (i32::from(orig[slot]) - i32::from(delta)).clamp(1, 100) as i8;
+            out[slot] = (i32::from(orig[slot]) - i32::from(entry.delta)).clamp(1, 100) as i8;
         }
     }
     out
@@ -234,16 +180,19 @@ impl ReferenceStateMachine for TempModRefMachine {
             TempModTransition::AcquireGuard => {
                 let byte_len = state.orig_entries.len() * 2;
                 state.live_entries = state.orig_entries.clone();
-                if byte_len > TEMP_MOD_MAX_BYTES {
-                    // F-01 fail-closed: ZERO mutations when byte_len > 256!
-                    state.failed_closed = true;
-                } else {
-                    state.failed_closed = false;
-                    for raw in &mut state.live_entries {
-                        let (slot, delta) = decode_temp_mod_entry(*raw);
-                        if is_foot_slot(slot) && delta != 0 {
-                            *raw = encode_temp_mod_entry(slot, 0);
+                match temp_mod_entry_count(byte_len) {
+                    Some(count) => {
+                        state.failed_closed = false;
+                        for raw in state.live_entries.iter_mut().take(count) {
+                            let e = decode_temp_mod_entry(*raw);
+                            if is_foot_temp_mod_slot(e.slot) && e.delta != 0 {
+                                *raw = encode_temp_mod_entry(e.slot, 0);
+                            }
                         }
+                    }
+                    None => {
+                        // F-01: fail closed with ZERO mutations when byte_len > 256!
+                        state.failed_closed = true;
                     }
                 }
                 state.guard_active = true;
@@ -259,7 +208,7 @@ impl ReferenceStateMachine for TempModRefMachine {
                 foot_delta,
                 non_foot_delta,
             } => {
-                while state.orig_entries.len() < TEMP_MOD_MAX_ENTRIES - 1 {
+                while state.orig_entries.len() < TEMP_MOD_MAX_ENTRIES - 2 {
                     let idx = state.orig_entries.len();
                     let slot = (15 + (idx % 24)) as u8;
                     state
@@ -269,9 +218,12 @@ impl ReferenceStateMachine for TempModRefMachine {
                 state
                     .orig_entries
                     .push(encode_temp_mod_entry(ATTR_IDX_LEFT_FOOT as u8, foot_delta));
+                state
+                    .orig_entries
+                    .push(encode_temp_mod_entry(ATTR_IDX_RIGHT_FOOT as u8, foot_delta));
                 for k in 0..extra {
                     let slot = if k % 2 == 0 {
-                        ATTR_IDX_RIGHT_FOOT as u8
+                        ATTR_IDX_LEFT_FOOT as u8
                     } else {
                         45u8
                     };
@@ -293,6 +245,7 @@ impl ReferenceStateMachine for TempModRefMachine {
 }
 
 struct ModelTempModGuard {
+    guarded_count: usize,
     failed_closed: bool,
     saved_foot_entries: Vec<(usize, u16)>,
 }
@@ -306,23 +259,25 @@ impl TempModSut {
     fn acquire_guard(&mut self) {
         assert!(self.guard.is_none());
         let byte_len = self.vec_mem.len() * 2;
-        if byte_len > TEMP_MOD_MAX_BYTES {
+        let Some(count) = temp_mod_entry_count(byte_len) else {
             self.guard = Some(ModelTempModGuard {
+                guarded_count: 0,
                 failed_closed: true,
                 saved_foot_entries: Vec::new(),
             });
             return;
-        }
+        };
         let mut saved_foot_entries = Vec::new();
-        for i in 0..self.vec_mem.len() {
+        for i in 0..count {
             let raw = self.vec_mem[i];
-            let (slot, delta) = decode_temp_mod_entry(raw);
-            if is_foot_slot(slot) && delta != 0 {
+            let decoded = decode_temp_mod_entry(raw);
+            if is_foot_temp_mod_slot(decoded.slot) && decoded.delta != 0 {
                 saved_foot_entries.push((i, raw));
-                self.vec_mem[i] = encode_temp_mod_entry(slot, 0);
+                self.vec_mem[i] = encode_temp_mod_entry(decoded.slot, 0);
             }
         }
         self.guard = Some(ModelTempModGuard {
+            guarded_count: count,
             failed_closed: false,
             saved_foot_entries,
         });
@@ -358,29 +313,42 @@ impl StateMachineTest for TempModStateMachineTest {
         match transition {
             TempModTransition::PushEntry { slot, delta } => {
                 let raw = encode_temp_mod_entry(slot, delta);
-                assert_eq!(decode_temp_mod_entry(raw), (slot, delta));
+                assert_eq!(decode_temp_mod_entry(raw), TempModEntry { slot, delta });
                 state.vec_mem.push(raw);
             }
             TempModTransition::AcquireGuard => state.acquire_guard(),
             TempModTransition::StripNonFoot { seed } => {
                 let base_attrs = make_base_attrs(seed);
-                let active_slice = if state.guard.as_ref().is_some_and(|g| g.failed_closed) {
-                    &[][..]
-                } else {
-                    &state.vec_mem[..]
-                };
+                let active_len = state
+                    .guard
+                    .as_ref()
+                    .map_or(state.vec_mem.len().min(TEMP_MOD_MAX_ENTRIES), |g| {
+                        g.guarded_count
+                    });
+                let active_slice = &state.vec_mem[..active_len];
+
+                let mut attrs = base_attrs;
+                strip_non_foot_temp_mods(&mut attrs, active_slice);
+
                 let expected = oracle_strip_non_foot(&base_attrs, active_slice);
-                assert_eq!(&expected[..POS_SLOT_COUNT], &base_attrs[..POS_SLOT_COUNT]);
-                assert_eq!(expected[ATTR_IDX_LEFT_FOOT], base_attrs[ATTR_IDX_LEFT_FOOT]);
-                assert_eq!(
-                    expected[ATTR_IDX_RIGHT_FOOT],
-                    base_attrs[ATTR_IDX_RIGHT_FOOT]
-                );
+                assert_eq!(attrs, expected);
+                assert_eq!(&attrs[..POS_SLOT_COUNT], &base_attrs[..POS_SLOT_COUNT]);
+                assert_eq!(attrs[ATTR_IDX_LEFT_FOOT], base_attrs[ATTR_IDX_LEFT_FOOT]);
+                assert_eq!(attrs[ATTR_IDX_RIGHT_FOOT], base_attrs[ATTR_IDX_RIGHT_FOOT]);
+
                 let mut bpd = [0xCCu8; BPD_SIZE];
-                for (i, &v) in expected.iter().enumerate() {
-                    bpd[BPD_ATTRS_OFFSET + i] = v as u8;
+                for (i, &val) in base_attrs.iter().enumerate() {
+                    bpd[BPD_ATTRS_OFFSET + i] = val as u8;
                 }
+                strip_non_foot_temp_mods_in_bpd(&mut bpd, active_slice);
                 assert_eq!(&bpd[0..BPD_ATTRS_OFFSET], &[0xCCu8; BPD_ATTRS_OFFSET]);
+                assert_eq!(
+                    &bpd[BPD_ATTRS_OFFSET + ATTR_BLOCK_LEN..BPD_SIZE],
+                    &[0xCCu8; BPD_SIZE - (BPD_ATTRS_OFFSET + ATTR_BLOCK_LEN)]
+                );
+                for (i, &expected_attr) in expected.iter().enumerate() {
+                    assert_eq!(bpd[BPD_ATTRS_OFFSET + i] as i8, expected_attr);
+                }
             }
             TempModTransition::RestoreFootMods => {
                 state.drop_guard();
@@ -391,7 +359,7 @@ impl StateMachineTest for TempModStateMachineTest {
                 foot_delta,
                 non_foot_delta,
             } => {
-                while state.vec_mem.len() < TEMP_MOD_MAX_ENTRIES - 1 {
+                while state.vec_mem.len() < TEMP_MOD_MAX_ENTRIES - 2 {
                     let idx = state.vec_mem.len();
                     let slot = (15 + (idx % 24)) as u8;
                     state
@@ -401,14 +369,21 @@ impl StateMachineTest for TempModStateMachineTest {
                 state
                     .vec_mem
                     .push(encode_temp_mod_entry(ATTR_IDX_LEFT_FOOT as u8, foot_delta));
+                state
+                    .vec_mem
+                    .push(encode_temp_mod_entry(ATTR_IDX_RIGHT_FOOT as u8, foot_delta));
                 for k in 0..extra {
                     let slot = if k % 2 == 0 {
-                        ATTR_IDX_RIGHT_FOOT as u8
+                        ATTR_IDX_LEFT_FOOT as u8
                     } else {
                         45u8
                     };
                     state.vec_mem.push(encode_temp_mod_entry(slot, foot_delta));
                 }
+                let byte_len = state.vec_mem.len() * 2;
+                assert!(byte_len > TEMP_MOD_MAX_BYTES);
+                assert_eq!(temp_mod_entry_count(byte_len), None);
+                assert_eq!(temp_mod_entry_count(byte_len + 1), None);
             }
             TempModTransition::Reset => {
                 state.drop_guard();
@@ -421,15 +396,22 @@ impl StateMachineTest for TempModStateMachineTest {
     fn check_invariants(state: &Self::SystemUnderTest, ref_state: &TempModRefState) {
         assert_eq!(state.vec_mem, ref_state.live_entries);
         assert_eq!(state.guard.is_some(), ref_state.guard_active);
+
         if let Some(ref g) = state.guard {
             assert_eq!(g.failed_closed, ref_state.failed_closed);
+            assert_eq!(
+                g.failed_closed,
+                ref_state.orig_entries.len() * 2 > TEMP_MOD_MAX_BYTES
+            );
             if g.failed_closed {
+                assert_eq!(g.guarded_count, 0);
                 assert_eq!(state.vec_mem, ref_state.orig_entries);
             } else {
+                assert_eq!(g.guarded_count, ref_state.orig_entries.len());
                 for &raw in &state.vec_mem {
-                    let (slot, delta) = decode_temp_mod_entry(raw);
-                    if is_foot_slot(slot) {
-                        assert_eq!(delta, 0);
+                    let entry = decode_temp_mod_entry(raw);
+                    if is_foot_temp_mod_slot(entry.slot) {
+                        assert_eq!(entry.delta, 0);
                     }
                 }
             }
@@ -443,7 +425,7 @@ impl StateMachineTest for TempModStateMachineTest {
 }
 
 // ============================================================================
-// State Machine 2: HotFootCaConfig File Watcher Protocol Model (M2, CE-4, 34feedf)
+// State Machine 2: HotFootCaConfig File Watcher Model (M2, CE-4, F-04, F-11)
 // ============================================================================
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -485,9 +467,8 @@ fn arb_cfg_for_watcher() -> impl Strategy<Value = FootCaConfig> {
         1 => Just(FootCaMode::Observe),
         2 => Just(FootCaMode::Full),
         2 => Just(FootCaMode::Mild),
-        3 => (2u8..=20u8)
-            .prop_filter("non-alias custom rating", |&r| r != 10)
-            .prop_map(FootCaMode::Custom),
+        3 => (MIN_WEAK_FOOT_RATING..=MAX_WEAK_FOOT_RATING)
+            .prop_map(|r| FootCaMode::Custom(WeakFootCap::new(r).unwrap())),
     ];
     let scope = prop_oneof![Just(FootCaScope::Global), Just(FootCaScope::HumanClub)];
     (mode, scope).prop_map(|(mode, scope)| FootCaConfig { mode, scope })
@@ -515,7 +496,7 @@ impl ReferenceStateMachine for WatcherRefMachine {
             .prop_map(|initial| {
                 let text = initial.serialize();
                 let sig = (1u64, text.len());
-                let hash = fnv1a_64_model(text.as_bytes());
+                let hash = fnv1a_64(text.as_bytes());
                 WatcherRefState {
                     disk: DiskFile::Present {
                         content: text,
@@ -639,7 +620,7 @@ impl ReferenceStateMachine for WatcherRefMachine {
                 DiskFile::Present { content, mtime, .. } => {
                     state.missing_logged = false;
                     let sig = (*mtime, content.len());
-                    let hash = fnv1a_64_model(content.as_bytes());
+                    let hash = fnv1a_64(content.as_bytes());
                     if state.last_observed_sig != Some(sig)
                         || state.last_observed_hash != Some(hash)
                     {
@@ -671,13 +652,18 @@ struct ModelHotConfigWatcher {
     last_sig: Option<(u64, usize)>,
     last_hash: Option<u64>,
     missing_logged: bool,
+    last_err: Option<FsError>,
+    warn_count: usize,
+    bug_commit_sig_before_read_m2: bool,
+    bug_skip_content_hash_ce4: bool,
+    bug_treat_io_err_as_not_found_34feedf: bool,
 }
 
 impl ModelHotConfigWatcher {
     fn new(initial: FootCaConfig) -> Self {
         let text = initial.serialize();
         let sig = (1u64, text.len());
-        let hash = fnv1a_64_model(text.as_bytes());
+        let hash = fnv1a_64(text.as_bytes());
         Self {
             disk: DiskFile::Present {
                 content: text,
@@ -686,11 +672,16 @@ impl ModelHotConfigWatcher {
                 transient_stat_err: false,
             },
             clock_mtime: 1,
-            packed_cfg: AtomicU32::new(pack_cfg_model(initial)),
+            packed_cfg: AtomicU32::new(pack_config(initial)),
             current: initial,
             last_sig: Some(sig),
             last_hash: Some(hash),
             missing_logged: false,
+            last_err: None,
+            warn_count: 0,
+            bug_commit_sig_before_read_m2: false,
+            bug_skip_content_hash_ce4: false,
+            bug_treat_io_err_as_not_found_34feedf: false,
         }
     }
 
@@ -717,44 +708,71 @@ impl ModelHotConfigWatcher {
     }
 
     fn current_atomic(&self) -> FootCaConfig {
-        unpack_cfg_model(self.packed_cfg.load(Ordering::Acquire))
+        unpack_config(self.packed_cfg.load(Ordering::Acquire))
     }
 
     fn poll_now(&mut self) -> FootCaConfig {
         match self.stat() {
             Ok(sig) => {
                 self.missing_logged = false;
-                if let Ok(text) = self.read_to_string() {
-                    let hash = fnv1a_64_model(text.as_bytes());
-                    if self.last_sig == Some(sig) && self.last_hash == Some(hash) {
-                        return self.current;
-                    }
+                if self.bug_skip_content_hash_ce4 && self.last_sig == Some(sig) {
+                    return self.current;
+                }
+                if self.bug_commit_sig_before_read_m2 {
                     self.last_sig = Some(sig);
-                    self.last_hash = Some(hash);
-                    if let Ok(next) = FootCaConfig::parse_strict(&text)
-                        && next != self.current
-                    {
-                        self.current = next;
-                        self.packed_cfg
-                            .store(pack_cfg_model(next), Ordering::Release);
+                }
+                match self.read_to_string() {
+                    Ok(text) => {
+                        self.last_err = None;
+                        let hash = fnv1a_64(text.as_bytes());
+                        if self.last_sig == Some(sig) && self.last_hash == Some(hash) {
+                            return self.current;
+                        }
+                        self.last_sig = Some(sig);
+                        self.last_hash = Some(hash);
+                        if let Ok(next) = FootCaConfig::parse_strict(&text)
+                            && next != self.current
+                        {
+                            self.current = next;
+                            self.packed_cfg.store(pack_config(next), Ordering::Release);
+                        }
+                    }
+                    Err(e) => {
+                        if self.last_err != Some(e) {
+                            self.last_err = Some(e);
+                            self.warn_count += 1;
+                        }
                     }
                 }
             }
             Err(FsError::NotFound) => {
-                if !self.missing_logged || self.current.mode != FootCaMode::Off {
-                    self.missing_logged = true;
-                    self.last_sig = None;
-                    self.last_hash = None;
-                    if self.current.mode != FootCaMode::Off {
-                        self.current = FootCaConfig::default();
-                        self.packed_cfg
-                            .store(pack_cfg_model(self.current), Ordering::Release);
-                    }
+                self.last_err = None;
+                self.handle_not_found();
+            }
+            Err(e @ (FsError::TransientIo | FsError::SharingViolation)) => {
+                if self.last_err != Some(e) {
+                    self.last_err = Some(e);
+                    self.warn_count += 1;
+                }
+                if self.bug_treat_io_err_as_not_found_34feedf {
+                    self.handle_not_found();
                 }
             }
-            Err(FsError::TransientIo | FsError::SharingViolation) => {}
         }
         self.current
+    }
+
+    fn handle_not_found(&mut self) {
+        if !self.missing_logged || self.current.mode != FootCaMode::Off {
+            self.missing_logged = true;
+            self.last_sig = None;
+            self.last_hash = None;
+            if self.current.mode != FootCaMode::Off {
+                self.current = FootCaConfig::default();
+                self.packed_cfg
+                    .store(pack_config(self.current), Ordering::Release);
+            }
+        }
     }
 }
 
@@ -845,8 +863,43 @@ impl StateMachineTest for WatcherStateMachineTest {
                 }
             }
             WatcherTransition::Poll => {
+                let before_sig = state.last_sig;
+                let before_hash = state.last_hash;
+                let before_cfg = state.current;
+                let is_locked = matches!(
+                    state.disk,
+                    DiskFile::Present {
+                        sharing_violation: true,
+                        transient_stat_err: false,
+                        ..
+                    }
+                );
+                let is_transient_stat = matches!(
+                    state.disk,
+                    DiskFile::Present {
+                        transient_stat_err: true,
+                        ..
+                    }
+                );
+
                 let polled = state.poll_now();
                 assert_eq!(polled, ref_state.active);
+
+                if is_locked || is_transient_stat {
+                    assert_eq!(state.last_sig, before_sig);
+                    assert_eq!(state.last_hash, before_hash);
+                    assert_eq!(state.current, before_cfg);
+                }
+                if let DiskFile::Present {
+                    ref content,
+                    sharing_violation: false,
+                    transient_stat_err: false,
+                    ..
+                } = state.disk
+                    && let Ok(expected_valid) = FootCaConfig::parse_strict(content)
+                {
+                    assert_eq!(state.current, expected_valid);
+                }
             }
         }
         state
@@ -876,4 +929,151 @@ prop_state_machine! {
 
     #[test]
     fn stateful_hot_foot_ca_config_watcher_model(sequential 1..40 => WatcherStateMachineTest);
+}
+
+#[test]
+fn temp_mod_deterministic_witnesses_cover_a3_first_match_i8_min_and_f01_fail_closed() {
+    let mut sut = TempModSut {
+        vec_mem: vec![
+            encode_temp_mod_entry(16, 0),
+            encode_temp_mod_entry(16, 25),
+            encode_temp_mod_entry(17, i8::MIN),
+            encode_temp_mod_entry(ATTR_IDX_LEFT_FOOT as u8, i8::MIN),
+            encode_temp_mod_entry(ATTR_IDX_RIGHT_FOOT as u8, 12),
+        ],
+        guard: None,
+    };
+    let orig_vec = sut.vec_mem.clone();
+    sut.acquire_guard();
+    assert!(!sut.guard.as_ref().unwrap().failed_closed);
+    assert_eq!(decode_temp_mod_entry(sut.vec_mem[3]).delta, 0);
+    assert_eq!(decode_temp_mod_entry(sut.vec_mem[4]).delta, 0);
+
+    let mut attrs = [50i8; ATTR_BLOCK_LEN];
+    attrs[16] = 60;
+    attrs[17] = 10;
+    attrs[ATTR_IDX_LEFT_FOOT] = 100;
+    attrs[ATTR_IDX_RIGHT_FOOT] = 80;
+    strip_non_foot_temp_mods(&mut attrs, &sut.vec_mem);
+    assert_eq!(attrs[16], 60);
+    assert_eq!(attrs[17], 100);
+    assert_eq!(attrs[ATTR_IDX_LEFT_FOOT], 100);
+    assert_eq!(attrs[ATTR_IDX_RIGHT_FOOT], 80);
+
+    sut.drop_guard();
+    assert_eq!(sut.vec_mem, orig_vec);
+
+    // F-01: byte_len > 256 MUST fail closed with ZERO mutations (never mutate prefix 0..128!)
+    assert_eq!(
+        temp_mod_entry_count(TEMP_MOD_MAX_BYTES),
+        Some(TEMP_MOD_MAX_ENTRIES)
+    );
+    assert_eq!(temp_mod_entry_count(TEMP_MOD_MAX_BYTES + 2), None);
+    assert_eq!(temp_mod_entry_count(3), None);
+
+    let mut over_vec = vec![encode_temp_mod_entry(20, 5); TEMP_MOD_MAX_ENTRIES + 2];
+    over_vec[10] = encode_temp_mod_entry(ATTR_IDX_LEFT_FOOT as u8, -15);
+    over_vec[TEMP_MOD_MAX_ENTRIES] = encode_temp_mod_entry(ATTR_IDX_RIGHT_FOOT as u8, 20);
+    let orig_over = over_vec.clone();
+
+    let mut over_sut = TempModSut {
+        vec_mem: over_vec,
+        guard: None,
+    };
+    over_sut.acquire_guard();
+    let g = over_sut.guard.as_ref().unwrap();
+    assert!(g.failed_closed);
+    assert_eq!(g.guarded_count, 0);
+    assert_eq!(over_sut.vec_mem, orig_over);
+    over_sut.drop_guard();
+    assert_eq!(over_sut.vec_mem, orig_over);
+}
+
+#[test]
+fn mutation_witnesses_prove_m2_ce4_f11_and_34feedf_are_strictly_enforced() {
+    let full = FootCaConfig {
+        mode: FootCaMode::Full,
+        scope: FootCaScope::Global,
+    };
+    let mild = FootCaConfig {
+        mode: FootCaMode::Mild,
+        scope: FootCaScope::Global,
+    };
+    let custom6 = FootCaConfig {
+        mode: FootCaMode::Custom(WeakFootCap::new(6).unwrap()),
+        scope: FootCaScope::HumanClub,
+    };
+
+    // 1. M2 witness + F-11 distinct-error warn check
+    let mut fixed = ModelHotConfigWatcher::new(full);
+    let mut buggy_m2 = ModelHotConfigWatcher::new(full);
+    buggy_m2.bug_commit_sig_before_read_m2 = true;
+    buggy_m2.bug_skip_content_hash_ce4 = true;
+
+    for w in [&mut fixed, &mut buggy_m2] {
+        w.clock_mtime += 1;
+        w.disk = DiskFile::Present {
+            content: custom6.serialize(),
+            mtime: w.clock_mtime,
+            sharing_violation: true,
+            transient_stat_err: false,
+        };
+        assert_eq!(w.poll_now(), full);
+        assert_eq!(w.poll_now(), full); // repeated same error deduplicates
+    }
+    assert_eq!(fixed.warn_count, 1);
+    // Distinct sequential error (TransientIo after SharingViolation) MUST emit a fresh warn (`F-11`)!
+    if let DiskFile::Present {
+        ref mut transient_stat_err,
+        ..
+    } = fixed.disk
+    {
+        *transient_stat_err = true;
+    }
+    assert_eq!(fixed.poll_now(), full);
+    assert_eq!(fixed.warn_count, 2);
+
+    for w in [&mut fixed, &mut buggy_m2] {
+        if let DiskFile::Present {
+            ref mut sharing_violation,
+            ref mut transient_stat_err,
+            ..
+        } = w.disk
+        {
+            *sharing_violation = false;
+            *transient_stat_err = false;
+        }
+    }
+    assert_eq!(fixed.poll_now(), custom6);
+    assert_eq!(buggy_m2.poll_now(), full);
+
+    // 2. CE-4 witness: 23B "full" -> 23B "mild" at IDENTICAL mtime
+    let mut fixed_ce4 = ModelHotConfigWatcher::new(full);
+    let mut buggy_ce4 = ModelHotConfigWatcher::new(full);
+    buggy_ce4.bug_skip_content_hash_ce4 = true;
+    for w in [&mut fixed_ce4, &mut buggy_ce4] {
+        w.disk = DiskFile::Present {
+            content: mild.serialize(),
+            mtime: 1,
+            sharing_violation: false,
+            transient_stat_err: false,
+        };
+    }
+    assert_eq!(fixed_ce4.poll_now(), mild);
+    assert_eq!(buggy_ce4.poll_now(), full);
+
+    // 3. 34feedf witness: transient stat error MUST NOT flip Full -> Off
+    let mut fixed_io = ModelHotConfigWatcher::new(full);
+    let mut buggy_io = ModelHotConfigWatcher::new(full);
+    buggy_io.bug_treat_io_err_as_not_found_34feedf = true;
+    for w in [&mut fixed_io, &mut buggy_io] {
+        w.disk = DiskFile::Present {
+            content: full.serialize(),
+            mtime: 1,
+            sharing_violation: false,
+            transient_stat_err: true,
+        };
+    }
+    assert_eq!(fixed_io.poll_now(), full);
+    assert_eq!(buggy_io.poll_now().mode, FootCaMode::Off);
 }
