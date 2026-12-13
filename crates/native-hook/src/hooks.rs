@@ -115,12 +115,7 @@ std::arch::global_asm!(
 
 #[cfg(all(windows, target_arch = "x86_64"))]
 unsafe extern "C" {
-    fn fm27_foot_ca_rca_entry(
-        param_1: *const u8,
-        param_2: i16,
-        param_3: i8,
-        param_4: u8,
-    ) -> u64;
+    fn fm27_foot_ca_rca_entry(param_1: *const u8, param_2: i16, param_3: i8, param_4: u8) -> u64;
 }
 
 /// RAII guard that snapshots `player + 0x1B8` (`param_2[0x37]` temp attribute modifier vector),
@@ -447,8 +442,9 @@ fn resolve_best_pos_with_solver(
             if pos == 1 {
                 continue;
             }
-            let fam =
-                unsafe { *(player_ptr.add(ACTUAL_PLAYER_ATTRS_OFFSET + pos as usize) as *const i8) };
+            let fam = unsafe {
+                *(player_ptr.add(ACTUAL_PLAYER_ATTRS_OFFSET + pos as usize) as *const i8)
+            };
             let mut c16 = best_fam_fallback;
             if fam > 11 {
                 // Evaluate vanilla real-foot RCA directly (matching decomp_0x1817bc2d0.c:89).
@@ -484,11 +480,7 @@ fn resolve_best_pos_with_solver(
 }
 
 #[inline]
-fn resolve_best_pos_if_needed(
-    rt: &HookRuntime,
-    player_ptr: *mut u8,
-    stored_ca: i16,
-) -> Option<i8> {
+fn resolve_best_pos_if_needed(rt: &HookRuntime, player_ptr: *mut u8, stored_ca: i16) -> Option<i8> {
     resolve_best_pos_with_solver(orig_rca_fn(rt), player_ptr, stored_ca)
 }
 
@@ -770,9 +762,9 @@ mod tests {
         let rf = unsafe { *bpd.add(BPD_ATTRS_OFFSET + ATTR_IDX_RIGHT_FOOT) } as i8;
         let both_100 = lf == 100 && rf == 100;
         match (pos, both_100) {
-            (3, true) => 155,  // DC on real feet
-            (12, true) => 159, // ST on real feet (vanilla winner!)
-            (3, false) => 131, // DC on spoofed feet
+            (3, true) => 155,   // DC on real feet
+            (12, true) => 159,  // ST on real feet (vanilla winner!)
+            (3, false) => 131,  // DC on spoofed feet
             (12, false) => 125, // ST on spoofed feet
             _ => 10,
         }
@@ -812,12 +804,24 @@ mod tests {
 
         // UI/IGE RCA preview & monthly growth cap MUST NOT be passed through in either build
         for rva in [0x16D_773A, 0x37D_1BFC, 0x37D_1C36] {
-            assert!(!should_passthrough_rca_caller(&STEAM_27_2_0, base, base + rva));
+            assert!(!should_passthrough_rca_caller(
+                &STEAM_27_2_0,
+                base,
+                base + rva
+            ));
         }
         for rva in [0x158_AAC6, 0x344_A54B, 0x344_A591] {
-            assert!(!should_passthrough_rca_caller(&XGP_27_2_0, base, base + rva));
+            assert!(!should_passthrough_rca_caller(
+                &XGP_27_2_0,
+                base,
+                base + rva
+            ));
         }
-        assert!(!should_passthrough_rca_caller(&STEAM_27_2_0, base, base - 16));
+        assert!(!should_passthrough_rca_caller(
+            &STEAM_27_2_0,
+            base,
+            base - 16
+        ));
         assert!(!should_passthrough_rca_caller(&XGP_27_2_0, base, base - 16));
     }
 
@@ -827,13 +831,7 @@ mod tests {
         static CAPTURED_RET: AtomicUsize = AtomicUsize::new(0);
         static CAPTURED_SUM: AtomicU64 = AtomicU64::new(0);
 
-        extern "C" fn probe_impl(
-            p1: *const u8,
-            p2: i16,
-            p3: i8,
-            p4: u8,
-            caller_ret: usize,
-        ) -> u64 {
+        extern "C" fn probe_impl(p1: *const u8, p2: i16, p3: i8, p4: u8, caller_ret: usize) -> u64 {
             CAPTURED_RET.store(caller_ret, Ordering::Release);
             let sum = (p1 as u64)
                 .wrapping_add(p2 as u16 as u64)

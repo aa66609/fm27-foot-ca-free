@@ -97,11 +97,7 @@ impl Trampoline19 {
         let back_jmp = encode_abs_jmp(resume_addr);
         unsafe {
             std::ptr::copy_nonoverlapping(original_bytes.as_ptr(), tramp_ptr, PATCH_LEN);
-            std::ptr::copy_nonoverlapping(
-                back_jmp.as_ptr(),
-                tramp_ptr.add(PATCH_LEN),
-                ABS_JMP_LEN,
-            );
+            std::ptr::copy_nonoverlapping(back_jmp.as_ptr(), tramp_ptr.add(PATCH_LEN), ABS_JMP_LEN);
             if !win32::make_page_rx(tramp_ptr, TRAMPOLINE_LEN) {
                 win32::free_page(tramp_ptr);
                 return Err(format!(
@@ -136,42 +132,49 @@ impl Trampoline19 {
     /// remain suspended, and trampoline pages are intentionally retained (never `VirtualFree`d).
     #[cfg(windows)]
     pub unsafe fn activate_all_quiesced(tramps: &mut [&mut Trampoline19]) -> Result<(), String> {
-        let ranges: Vec<(usize, usize)> = tramps.iter().map(|t| (t.target_addr, PATCH_LEN)).collect();
+        let ranges: Vec<(usize, usize)> =
+            tramps.iter().map(|t| (t.target_addr, PATCH_LEN)).collect();
 
-        let batch_res = win32::with_quiesced_threads(&ranges, || -> Result<(), (usize, usize, u32)> {
-            for i in 0..tramps.len() {
-                if tramps[i].installed {
-                    continue;
-                }
-                match unsafe {
-                    win32::patch_code_bytes_no_alloc(tramps[i].target_addr, &tramps[i].entry_patch)
-                } {
-                    Ok(()) => {
-                        tramps[i].installed = true;
+        let batch_res =
+            win32::with_quiesced_threads(&ranges, || -> Result<(), (usize, usize, u32)> {
+                for i in 0..tramps.len() {
+                    if tramps[i].installed {
+                        continue;
                     }
-                    Err(win32_err) => {
-                        // Roll back already-patched targets while threads remain suspended;
-                        // deliberately do NOT call VirtualFree on live trampoline pages.
-                        for j in (0..i).rev() {
-                            if tramps[j].installed {
-                                let _ = unsafe {
-                                    win32::patch_code_bytes_no_alloc(
-                                        tramps[j].target_addr,
-                                        &tramps[j].original_bytes,
-                                    )
-                                };
-                                tramps[j].installed = false;
-                            }
+                    match unsafe {
+                        win32::patch_code_bytes_no_alloc(
+                            tramps[i].target_addr,
+                            &tramps[i].entry_patch,
+                        )
+                    } {
+                        Ok(()) => {
+                            tramps[i].installed = true;
                         }
-                        return Err((i, tramps[i].target_addr, win32_err));
+                        Err(win32_err) => {
+                            // Roll back already-patched targets while threads remain suspended;
+                            // deliberately do NOT call VirtualFree on live trampoline pages.
+                            for j in (0..i).rev() {
+                                if tramps[j].installed {
+                                    let _ = unsafe {
+                                        win32::patch_code_bytes_no_alloc(
+                                            tramps[j].target_addr,
+                                            &tramps[j].original_bytes,
+                                        )
+                                    };
+                                    tramps[j].installed = false;
+                                }
+                            }
+                            return Err((i, tramps[i].target_addr, win32_err));
+                        }
                     }
                 }
-            }
-            Ok(())
-        })?;
+                Ok(())
+            })?;
 
         batch_res.map_err(|(idx, addr, err)| {
-            format!("VirtualProtect(RWX) failed activating hook #{idx} at {addr:#x} (win32 err={err})")
+            format!(
+                "VirtualProtect(RWX) failed activating hook #{idx} at {addr:#x} (win32 err={err})"
+            )
         })
     }
 
@@ -191,7 +194,12 @@ impl Trampoline19 {
         let res = win32::with_quiesced_threads(&ranges, || unsafe {
             win32::patch_code_bytes_no_alloc(self.target_addr, &self.original_bytes)
         })?;
-        res.map_err(|e| format!("VirtualProtect(RWX) failed restoring {:#x} (err={e})", self.target_addr))?;
+        res.map_err(|e| {
+            format!(
+                "VirtualProtect(RWX) failed restoring {:#x} (err={e})",
+                self.target_addr
+            )
+        })?;
         self.installed = false;
         unsafe { win32::free_page(self.trampoline_ptr) };
         self.trampoline_ptr = std::ptr::null_mut();
@@ -244,14 +252,16 @@ mod tests {
 
         // Wrong prologue must be rejected cleanly during prepare
         let bad_expected = [0x90u8; PATCH_LEN];
-        assert!(unsafe {
-            Trampoline19::prepare(
-                page as usize,
-                test_detour as *const () as usize,
-                Some(&bad_expected),
-            )
-        }
-        .is_err());
+        assert!(
+            unsafe {
+                Trampoline19::prepare(
+                    page as usize,
+                    test_detour as *const () as usize,
+                    Some(&bad_expected),
+                )
+            }
+            .is_err()
+        );
 
         // Phase 1: Prepare leaves target_fn completely untouched!
         let mut tramp = unsafe {

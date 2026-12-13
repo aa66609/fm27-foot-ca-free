@@ -256,7 +256,12 @@ mod tests {
                 );
                 if idx > 0 {
                     // All 13 RTTI vtables are 8-byte aligned pointers in rodata.
-                    assert_eq!(rva & 7, 0, "unaligned vtable RVA[{idx}] {rva:#x} in {}", p.id);
+                    assert_eq!(
+                        rva & 7,
+                        0,
+                        "unaligned vtable RVA[{idx}] {rva:#x} in {}",
+                        p.id
+                    );
                 }
             }
         }
@@ -284,10 +289,7 @@ mod tests {
         assert_eq!(STEAM_27_2_0.prologue_alloc[15], 0xA8);
         assert_eq!(XGP_27_2_0.prologue_alloc[15], 0x98);
         assert_ne!(STEAM_27_2_0.prologue_alloc, XGP_27_2_0.prologue_alloc);
-        assert_eq!(
-            &STEAM_27_2_0.prologue_alloc[16..19],
-            &[0x01, 0x00, 0x00]
-        );
+        assert_eq!(&STEAM_27_2_0.prologue_alloc[16..19], &[0x01, 0x00, 0x00]);
         assert_eq!(&XGP_27_2_0.prologue_alloc[16..19], &[0x01, 0x00, 0x00]);
     }
 

@@ -1,7 +1,8 @@
 [package]
 name = "fm27-foot-ca-core"
-version = "1.1.0"
-edition = "2024"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
 description = "FM27 Foot-Free CA core configuration parser, F2-CliffSafe decision math, and bit-exact RCA/allocator helpers"
 
 [dependencies]

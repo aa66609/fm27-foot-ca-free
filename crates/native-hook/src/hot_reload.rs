@@ -163,8 +163,7 @@ impl HotFootCaConfig {
                                         ),
                                     );
                                     g.current = next;
-                                    self.cached_cfg
-                                        .store(pack_config(next), Ordering::Release);
+                                    self.cached_cfg.store(pack_config(next), Ordering::Release);
                                 }
                             }
                             Err(errs) => {
@@ -187,7 +186,9 @@ impl HotFootCaConfig {
                     Err(e) => {
                         emit_warn(
                             custom_logger,
-                            &format!("Failed to read hot-reloaded foot_ca_free.cfg (will retry): {e}"),
+                            &format!(
+                                "Failed to read hot-reloaded foot_ca_free.cfg (will retry): {e}"
+                            ),
                         );
                     }
                 }
@@ -261,10 +262,8 @@ mod tests {
 
     #[test]
     fn hot_reload_switches_modes_retries_read_failure_and_disables_on_delete() {
-        let dir = std::env::temp_dir().join(format!(
-            "fm27_foot_ca_hot_test_{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("fm27_foot_ca_hot_test_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::create_dir_all(&dir);
         let cfg_path = dir.join("foot_ca_free.cfg");

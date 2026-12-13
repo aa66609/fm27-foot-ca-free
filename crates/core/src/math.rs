@@ -88,10 +88,7 @@ pub fn versatility_tax_raw(param_1: i32, param_2: u32) -> i32 {
     // Note: in decomp_0x1817b5410.c:66, `cVar7` (not `*param_4`) is always added to `*param_3`!
     let c7_val = c7_raw as i8 as i32;
 
-    let u5: u32 = u32::from((param_2 & 0x1c000) != 0)
-        + u32::from((param_2 & 0x1c) != 0)
-        + u6
-        + 1
+    let u5: u32 = u32::from((param_2 & 0x1c000) != 0) + u32::from((param_2 & 0x1c) != 0) + u6 + 1
         - u32::from(mid_bands == 0);
 
     let mut u4 = if u6 != 0 && u5 >= 2 { u5 + 2 } else { u5 };
@@ -99,16 +96,8 @@ pub fn versatility_tax_raw(param_1: i32, param_2: u32) -> i32 {
         u4 = 3;
     }
 
-    let i1 = if mid_bands >= 2 {
-        param_1 - 3
-    } else {
-        param_1
-    } + (line_count + c7_val) * 3;
-    let i2 = if (param_2 & 0x19b6c) != 0 {
-        i1 - 3
-    } else {
-        i1
-    };
+    let i1 = if mid_bands >= 2 { param_1 - 3 } else { param_1 } + (line_count + c7_val) * 3;
+    let i2 = if (param_2 & 0x19b6c) != 0 { i1 - 3 } else { i1 };
 
     if (param_2 & 0x3800) != 0 && (param_2 & 0xe0) != 0 && u4 < 2 {
         u4 = 2;

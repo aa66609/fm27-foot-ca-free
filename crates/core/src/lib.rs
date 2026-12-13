@@ -303,22 +303,19 @@ mod tests {
         assert_eq!(mild.mode.f_ref_raw(), Some(50));
 
         // Verify distributed on-disk presets/*.cfg parse cleanly and match expected presets (A6)
-        let disk_full = FootCaConfig::parse_strict(include_str!(
-            "../../../presets/foot_ca_free.full.cfg"
-        ))
-        .expect("presets/foot_ca_free.full.cfg valid");
+        let disk_full =
+            FootCaConfig::parse_strict(include_str!("../../../presets/foot_ca_free.full.cfg"))
+                .expect("presets/foot_ca_free.full.cfg valid");
         assert_eq!(disk_full, full);
 
-        let disk_mild = FootCaConfig::parse_strict(include_str!(
-            "../../../presets/foot_ca_free.mild.cfg"
-        ))
-        .expect("presets/foot_ca_free.mild.cfg valid");
+        let disk_mild =
+            FootCaConfig::parse_strict(include_str!("../../../presets/foot_ca_free.mild.cfg"))
+                .expect("presets/foot_ca_free.mild.cfg valid");
         assert_eq!(disk_mild, mild);
 
-        let disk_observe = FootCaConfig::parse_strict(include_str!(
-            "../../../presets/foot_ca_free.observe.cfg"
-        ))
-        .expect("presets/foot_ca_free.observe.cfg valid");
+        let disk_observe =
+            FootCaConfig::parse_strict(include_str!("../../../presets/foot_ca_free.observe.cfg"))
+                .expect("presets/foot_ca_free.observe.cfg valid");
         assert_eq!(disk_observe.mode, FootCaMode::Observe);
         assert_eq!(disk_observe.scope, FootCaScope::Global);
     }

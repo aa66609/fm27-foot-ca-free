@@ -223,13 +223,9 @@ pub fn resolve_player_playing_club(
 
     // 4. Standalone B-club contract (`*(PERSON + 0xB0)[1]` or `[3]`).
     for slot in [1usize, 3usize] {
-        if let Some(club) = resolve_club_from_extra_slot(
-            profile,
-            base,
-            person,
-            slot,
-            &[profile.b_club_vtable],
-        ) {
+        if let Some(club) =
+            resolve_club_from_extra_slot(profile, base, person, slot, &[profile.b_club_vtable])
+        {
             return Some(club);
         }
     }

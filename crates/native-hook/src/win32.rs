@@ -78,11 +78,7 @@ mod ffi {
             fl_allocation_type: u32,
             fl_protect: u32,
         ) -> *mut c_void;
-        pub fn VirtualFree(
-            lp_address: *mut c_void,
-            dw_size: usize,
-            dw_free_type: u32,
-        ) -> i32;
+        pub fn VirtualFree(lp_address: *mut c_void, dw_size: usize, dw_free_type: u32) -> i32;
         pub fn VirtualProtect(
             lp_address: *const c_void,
             dw_size: usize,
@@ -307,11 +303,7 @@ pub fn is_range_executable(addr: usize, len: usize) -> bool {
 pub fn find_module_base(name: &str) -> Option<usize> {
     let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
     let h = unsafe { ffi::GetModuleHandleW(wide.as_ptr()) };
-    if h.is_null() {
-        None
-    } else {
-        Some(h as usize)
-    }
+    if h.is_null() { None } else { Some(h as usize) }
 }
 
 #[cfg(not(windows))]
@@ -341,7 +333,8 @@ pub fn read_pe_identity(base: usize) -> Option<PeIdentity> {
         return None;
     }
     let time_date_stamp = unsafe { std::ptr::read_unaligned((base + pe_off + 8) as *const u32) };
-    let size_of_image = unsafe { std::ptr::read_unaligned((base + pe_off + 24 + 56) as *const u32) };
+    let size_of_image =
+        unsafe { std::ptr::read_unaligned((base + pe_off + 24 + 56) as *const u32) };
     Some(PeIdentity {
         base,
         time_date_stamp,

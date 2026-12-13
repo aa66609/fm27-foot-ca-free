@@ -1,0 +1,17 @@
+[workspace]
+
+[package]
+name = "fm27-foot-ca-verification"
+version = "1.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+description = "Isolated property-based, stateful state-machine, and Loom C11 concurrency verification suite for fm27-foot-ca-core"
+
+[dependencies]
+fm27-foot-ca-core = { path = "../crates/core" }
+
+[dev-dependencies]
+proptest = "1.12.0"
+proptest-state-machine = "0.9.0"
+loom = "0.7.3"
