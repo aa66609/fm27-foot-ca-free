@@ -268,12 +268,12 @@ impl TempModSut {
             return;
         };
         let mut saved_foot_entries = Vec::new();
-        for i in 0..count {
-            let raw = self.vec_mem[i];
+        for (i, entry) in self.vec_mem.iter_mut().enumerate().take(count) {
+            let raw = *entry;
             let decoded = decode_temp_mod_entry(raw);
             if is_foot_temp_mod_slot(decoded.slot) && decoded.delta != 0 {
                 saved_foot_entries.push((i, raw));
-                self.vec_mem[i] = encode_temp_mod_entry(decoded.slot, 0);
+                *entry = encode_temp_mod_entry(decoded.slot, 0);
             }
         }
         self.guard = Some(ModelTempModGuard {

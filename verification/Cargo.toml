@@ -8,10 +8,8 @@ license = "MIT"
 publish = false
 description = "Isolated property-based, stateful state-machine, and Loom C11 concurrency verification suite for fm27-foot-ca-core"
 
-[dependencies]
-fm27-foot-ca-core = { path = "../crates/core" }
-
 [dev-dependencies]
+fm27-foot-ca-core = { path = "../crates/core" }
 proptest = "1.12.0"
 proptest-state-machine = "0.9.0"
 loom = "0.7.3"
