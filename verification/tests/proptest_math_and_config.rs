@@ -19,7 +19,7 @@ use fm27_foot_ca_core::policy::{
     resolve_best_pos, should_try_alt_shadow,
 };
 use fm27_foot_ca_core::profiles::{
-    PROFILES, STEAM_27_2_0, TRAMPOLINE_PROLOGUE_LEN, XGP_27_2_0, find_build_profile,
+    PROFILES, STEAM_27_2_0, STEAM_27_2_1, TRAMPOLINE_PROLOGUE_LEN, XGP_27_2_0, find_build_profile,
     format_supported_builds, select_profile, should_passthrough_rca_caller,
 };
 use fm27_foot_ca_core::{
@@ -376,7 +376,7 @@ fn golden_versatility_tax_and_pos_tax_kill_zero_return_mutation_f05() {
 
 #[test]
 fn golden_verified_27_2_0_steam_and_xgp_rvas_kill_any_rva_perturbation_f05() {
-    // Kills Mutant 6: STEAM_27_2_0.rva_rca_solver += 0x10 (and ANY 1-bit flip in all 42 verified RVAs!)
+    // Kills Mutant 6: STEAM_27_2_0.rva_rca_solver += 0x10 (and any bit flip in either 27.2.0 build).
     assert_eq!(STEAM_27_2_0.pe_timestamp, 0x6B13_2166);
     assert_eq!(STEAM_27_2_0.size_of_image, 0x17FC_C000);
     assert_eq!(STEAM_27_2_0.rva_rca_solver, 0x017B_2410);
@@ -436,6 +436,56 @@ fn golden_verified_27_2_0_steam_and_xgp_rvas_kill_any_rva_perturbation_f05() {
             0x04A8_A888,
             0x04B7_B028,
             0x04CE_6278,
+        ]
+    );
+}
+
+#[test]
+fn golden_verified_27_2_1_steam_identity_prologues_and_rvas_f05() {
+    assert_eq!(STEAM_27_2_1.id, "steam-27.2.1");
+    assert_eq!(STEAM_27_2_1.display_name, "FM27 27.2.1 (Steam)");
+    assert_eq!(STEAM_27_2_1.pe_timestamp, 0x6B1B_D38E);
+    assert_eq!(STEAM_27_2_1.size_of_image, 0x188F_F000);
+    assert_eq!(
+        STEAM_27_2_1.prologue_rca,
+        [
+            0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x81,
+            0xEC, 0x68, 0x04, 0x00, 0x00,
+        ]
+    );
+    assert_eq!(
+        STEAM_27_2_1.prologue_alloc,
+        [
+            0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x81,
+            0xEC, 0xA8, 0x01, 0x00, 0x00,
+        ]
+    );
+    assert_eq!(STEAM_27_2_1.rva_rca_solver, 0x017B_2850);
+    assert_eq!(STEAM_27_2_1.rva_alloc_wrapper, 0x017B_C710);
+    assert_eq!(
+        STEAM_27_2_1.all_rvas(),
+        [
+            0x017B_2850,
+            0x017B_C710,
+            0x037C_6547,
+            0x0177_1632,
+            0x02F9_3E65,
+            0x02F9_3EBE,
+            0x02F9_57A5,
+            0x058C_AE40,
+            0x04E7_CFE8,
+            0x04E9_E6B8,
+            0x04E9_7948,
+            0x04EE_6638,
+            0x04EE_6B68,
+            0x0514_2848,
+            0x0514_2D78,
+            0x04CB_6E48,
+            0x04CB_73B8,
+            0x04F8_5D08,
+            0x04E5_CDB8,
+            0x04F7_0D88,
+            0x0512_9D58,
         ]
     );
 }
@@ -1081,9 +1131,11 @@ fn profiles_all_rvas_bounds_alignment_and_disjointness() {
             assert_eq!(scope_rva & 7, 0);
         }
     }
-    assert_eq!(global_rvas.len(), 42);
+    assert_eq!(PROFILES.len(), 3);
+    assert_eq!(global_rvas.len(), PROFILES.len() * 21);
     assert_ne!(STEAM_27_2_0.prologue_alloc, XGP_27_2_0.prologue_alloc);
     assert_eq!(STEAM_27_2_0.prologue_alloc[15], 0xA8);
+    assert_eq!(STEAM_27_2_1.prologue_alloc[15], 0xA8);
     assert_eq!(XGP_27_2_0.prologue_alloc[15], 0x98);
 }
 
@@ -1106,15 +1158,13 @@ proptest! {
             );
         }
 
-        for &rva in &STEAM_27_2_0.rca_passthrough_ret_rvas {
-            let addr = safe_base + rva;
-            prop_assert!(should_passthrough_rca_caller(&STEAM_27_2_0, safe_base, addr));
-            prop_assert!(!should_passthrough_rca_caller(&XGP_27_2_0, safe_base, addr));
-        }
-        for &rva in &XGP_27_2_0.rca_passthrough_ret_rvas {
-            let addr = safe_base + rva;
-            prop_assert!(should_passthrough_rca_caller(&XGP_27_2_0, safe_base, addr));
-            prop_assert!(!should_passthrough_rca_caller(&STEAM_27_2_0, safe_base, addr));
+        for p in PROFILES {
+            for &rva in &p.rca_passthrough_ret_rvas {
+                let addr = safe_base + rva;
+                for q in PROFILES {
+                    prop_assert_eq!(should_passthrough_rca_caller(q, safe_base, addr), p == q);
+                }
+            }
         }
     }
 
@@ -1123,11 +1173,13 @@ proptest! {
         ts in prop_oneof![
             1 => Just(0x6B13_2166u32),
             1 => Just(0x6B13_23E5u32),
+            1 => Just(0x6B1B_D38Eu32),
             4 => any::<u32>(),
         ],
         soi in prop_oneof![
             1 => Just(0x17FC_C000u32),
             1 => Just(0x1758_7000u32),
+            1 => Just(0x188F_F000u32),
             4 => any::<u32>(),
         ],
     ) {
@@ -1138,6 +1190,8 @@ proptest! {
             Some(&STEAM_27_2_0)
         } else if ts == 0x6B13_23E5 && soi == 0x1758_7000 {
             Some(&XGP_27_2_0)
+        } else if ts == 0x6B1B_D38E && soi == 0x188F_F000 {
+            Some(&STEAM_27_2_1)
         } else {
             None
         };

@@ -12,9 +12,9 @@ using BepInEx.Unity.IL2CPP;
 [assembly: TargetFramework(".NETCoreApp,Version=v6.0", FrameworkDisplayName = ".NET 6.0")]
 [assembly: AssemblyTitle("FM27 Foot-Free CA")]
 [assembly: AssemblyProduct("FM27 Foot-Free CA")]
-[assembly: AssemblyVersion("1.1.0.0")]
-[assembly: AssemblyFileVersion("1.1.0.0")]
-[assembly: AssemblyInformationalVersion("1.1.0")]
+[assembly: AssemblyVersion("1.2.0.0")]
+[assembly: AssemblyFileVersion("1.2.0.0")]
+[assembly: AssemblyInformationalVersion("1.2.0")]
 
 namespace FM27FootCaFree;
 
@@ -27,7 +27,7 @@ public sealed class Plugin : BasePlugin
 {
     public const string PluginGuid = "com.fm27footcafree.plugin";
     public const string PluginName = "FM27 Foot-Free CA";
-    public const string PluginVersion = "1.1.0";
+    public const string PluginVersion = "1.2.0";
 
     // Retained for process lifetime while native trampolines point into the DLL.
     private static IntPtr _nativeHookHandle;

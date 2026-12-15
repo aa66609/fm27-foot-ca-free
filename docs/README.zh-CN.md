@@ -1,8 +1,8 @@
-# FM27 Foot-Free CA（双足免占 CA，`v1.1.0`）
+# FM27 Foot-Free CA（双足免占 CA，`v1.2.0`）
 
 [English](../README.md) · [繁體中文](README.zh-TW.md) · **简体中文** · [한국어](README.ko.md) · [日本語](README.ja.md)
 
-面向 **Football Manager 27（`27.2.0+2531741` — Steam 与 Xbox PC Game Pass）** 的轻量级开源 BepInEx 6 原生插件：让**左右脚能力不再占用球员的当前能力（CA）属性预算**，同时**绝不削弱单脚球星**、**不主动扣减也不直接改写存档 CA**，并内置**双版本**供玩家随时热重载切换。
+面向 **Football Manager 27（Steam `27.2.1+2536568` 和 `27.2.0+2531741`；Xbox PC Game Pass `27.2.0+2531741`）** 的轻量级开源 BepInEx 6 原生插件：让**左右脚能力不再占用球员的当前能力（CA）属性预算**，同时**绝不削弱单脚球星**、**不主动扣减也不直接改写存档 CA**，并内置**双版本**供玩家随时热重载切换。
 
 ![FM27 双足免占 CA — 左右脚不占当前能力](../assets/docs/banner-zh-cn.png)
 
@@ -16,7 +16,7 @@
 - 给小牛安排**逆足训练**（原版训练上限为 `1 → 9`）时，逆足每涨一点，其他属性就会在后续月度分配里被悄悄压低“还债”。
 - 惯用脚不满 `20`（内部值 `< 100`）的球员，在原版 RCA 计算中还会撞上双倍加权断崖。
 
-**FM27 Foot-Free CA** 通过经实测验证的 **`F2-CliffSafe`** 算法，拦截原生 RCA 计算（Steam `0x17B2410` / Xbox PC Game Pass `0x165A1A0`）与属性分配器（`0x17BC2D0` / `0x1664E90`）：全程在栈上影子副本中免除逆足 CA 税，绝不改动球员真实的左右脚与位置熟练度，属性会在各自下一次月度更新日自动自然补涨。
+**FM27 Foot-Free CA** 通过经实测验证的 **`F2-CliffSafe`** 算法，拦截原生 RCA 计算函数与属性分配器（Steam `27.2.1` 分别为 `0x17B2850` 和 `0x17BC710`，其他版本见下方 PE 支持表）：全程在栈上影子副本中免除逆足 CA 税，绝不改动球员真实的左右脚与位置熟练度，属性会在各自下一次月度更新日自动自然补涨。
 
 ---
 
@@ -41,9 +41,9 @@
 
 ```mermaid
 flowchart LR
-    A["game_plugin.dll (FM 27.2.0 Steam / XGP)"] --> B["多平台 PE (TS, SOI) + 逐版本 19B 入口校验"]
-    B --> C["RCA 计算 Hook (0x17B2410 / 0x165A1A0)"]
-    B --> D["属性分配器 Hook (0x17BC2D0 / 0x1664E90)"]
+    A["game_plugin.dll (FM 27.2.1 / 27.2.0 Steam & 27.2.0 XGP)"] --> B["多平台 PE (TS, SOI) + 逐版本 19B 入口校验"]
+    B --> C["RCA 计算 Hook (0x17B2850 / 0x17B2410 / 0x165A1A0)"]
+    B --> D["属性分配器 Hook (0x17BC710 / 0x17BC2D0 / 0x1664E90)"]
 
     C --> E{"调用方返回地址过滤"}
     E -->|"最佳位置 / 位置训练推荐 / 重伤降 CA (5 处)"| F["透传原版真实双脚 RCA"]
@@ -65,9 +65,9 @@ flowchart LR
    - **Steam**：`<SteamLibrary>\steamapps\common\Football Manager 27\`
    - **Xbox PC Game Pass（XGP / Microsoft Store）**：通常为 `<盘符>:\XboxGames\Football Manager 27\Content\`（即 `fm.exe` 所在目录；早期锁定的 `WindowsApps` 安装路径无法安装 Mod）。
 2. 前往 [Releases](https://github.com/aa66609/fm27-foot-ca-free/releases) 按需下载对应压缩包：
-   - **双版本合集包**（内含两套预设）：`FM27FootCaFree-v1.1.0-all-in-one-win64.zip` — 打开 `1_Full_1of20`（彻底免脚）或 `2_Mild_10of20`（温和减税），将里面的 `BepInEx` 文件夹复制到 FM27 根目录。
-   - **彻底免脚版单包（`1/20`）**：`FM27FootCaFree-v1.1.0-full-1of20-win64.zip` — 直接解压到 FM27 根目录。
-   - **温和减税版单包（`10/20`）**：`FM27FootCaFree-v1.1.0-mild-10of20-win64.zip` — 直接解压到 FM27 根目录。
+   - **双版本合集包**（内含两套预设）：`FM27FootCaFree-v1.2.0-all-in-one-win64.zip` — 打开 `1_Full_1of20`（彻底免脚）或 `2_Mild_10of20`（温和减税），将里面的 `BepInEx` 文件夹复制到 FM27 根目录。
+   - **彻底免脚版单包（`1/20`）**：`FM27FootCaFree-v1.2.0-full-1of20-win64.zip` — 直接解压到 FM27 根目录。
+   - **温和减税版单包（`10/20`）**：`FM27FootCaFree-v1.2.0-mild-10of20-win64.zip` — 直接解压到 FM27 根目录。
    *（两版核心 DLL 完全一致，且都自带 `presets\` 全部预设模板，仅默认 `foot_ca_free.cfg` 不同。）*
 3. 确认最终目录结构如下：
    ```text
@@ -84,7 +84,7 @@ flowchart LR
 
 ## 查看日志确认加载成功（`FM27FootCaFree.log`）
 
-进入游戏并推进一天或查看球员属性页后，打开 `<FM27 游戏根目录>\BepInEx\plugins\FM27FootCaFree\FM27FootCaFree.log`。正常加载会看到类似如下日志：
+进入游戏并推进一天或查看球员属性页后，打开 `<FM27 游戏根目录>\BepInEx\plugins\FM27FootCaFree\FM27FootCaFree.log`。以下是 **FM27 27.2.0 (Steam)** 正常运行时的实际日志：
 
 ```text
 [2026-12-12T02:03:35Z] [INFO] FM27 Foot-Free CA v1.1.0 native hook starting...
@@ -94,11 +94,13 @@ flowchart LR
 [2026-12-12T02:05:46Z] [INFO] Active [0x17b2410]: rca_hits=1 mode=full scope=global last_rca=77
 ```
 
-> **Xbox PC Game Pass 说明**：XGP 平台日志会输出 `FM27 27.2.0 (Xbox Game Pass)` 与 `0x165a1a0 + 0x1664e90`（对应 `Active [0x1664e90]` / `Active [0x165a1a0]`）。如果 XGP 首次启动因 Xbox Live / Gaming Services 登录或冷启动较慢，初始化线程最长会等待 **600 秒**（等待满 60 秒时会输出一条提示日志）才会超时。
+> **Steam `27.2.1`**：安装日志应显示 `FM27 27.2.1 (Steam)` 和 `0x17b2850 + 0x17bc710`，随后会看到 `Active [0x17bc710]` / `Active [0x17b2850]`。
+>
+> **Xbox PC Game Pass `27.2.0`**：安装日志应显示 `FM27 27.2.0 (Xbox Game Pass)` 与 `0x165a1a0 + 0x1664e90`（对应 `Active [0x1664e90]` / `Active [0x165a1a0]`）。如果 XGP 首次启动因 Xbox Live / Gaming Services 登录或冷启动较慢，初始化线程最长会等待 **600 秒**（等待满 60 秒时会输出一条提示日志）才会超时。
 
 | 日志现象 | 含义与处理方式 |
 |---|---|
-| 出现 `Installed ... hooks` 与 `Active [0x17bc2d0]` / `Active [0x17b2410]` *(XGP：`0x1664e90` / `0x165a1a0`)* | 插件 Hook 安装成功且已正常运行。 |
+| 出现 `Installed ... hooks` 和 `Active`（分配器 / RCA）：<br>Steam `27.2.1`：`0x17bc710` / `0x17b2850`<br>Steam `27.2.0`：`0x17bc2d0` / `0x17b2410`<br>XGP `27.2.0`：`0x1664e90` / `0x165a1a0` | 插件 Hook 安装成功且已正常运行。 |
 | 显示 `mode=off` 或 `mode=observe` | 打开 `foot_ca_free.cfg` 改为 `mode full` 或 `mode mild`，保存后约 1 秒自动热重载生效。 |
 | `Startup aborted due to config error` | `foot_ca_free.cfg` 存在语法错误，从 `presets\` 复制一份模板覆盖后重启游戏即可。 |
 | `unsupported game_plugin.dll build` 或入口字节校验不匹配 | 游戏版本更新导致函数偏移变化，插件已自动安全停用防闪退，等待适配更新即可。 |
@@ -111,7 +113,7 @@ flowchart LR
 > [!IMPORTANT]
 > **如果你用 FMRTE 等外部修改器查看球员，发现双足球员的“推荐 CA”不但没降，反而比实际 CA 高出 20～35 点，这绝非 BUG——恰恰是双足免占 CA 已经真实生效的直接证明！**
 
-像 **FMRTE** 这类外部修改器只从内存读取球员的当前属性与真实左右脚，再用**修改器自身写死的原版公式**计算“推荐 CA”，**完全不会经过游戏本体被 Hook 的原生 RCA 函数**（`0x17B2410` / `0x165A1A0`）。只有**游戏自带的内置核武（IGE，且需 `scope global`）**才会读取 Hook 后的免脚推荐 CA：
+像 **FMRTE** 这类外部修改器只从内存读取球员的当前属性与真实左右脚，再用**修改器自身写死的原版公式**计算“推荐 CA”，**完全不会经过游戏本体被 Hook 的原生 RCA 函数**（Steam `27.2.1`：`0x17B2850`；Steam `27.2.0`：`0x17B2410`；XGP `27.2.0`：`0x165A1A0`）。只有**游戏自带的内置核武（IGE，且需 `scope global`）**才会读取 Hook 后的免脚推荐 CA：
 
 | 查看工具 | 属性还没轮到月度补涨前（刚开档第 1 天） | 属性已补涨完成后（免双足税已生效！） |
 |---|---|---|
@@ -125,19 +127,26 @@ flowchart LR
 
 ## 安全性与 Mod 共存保证
 
-- **零误伤单脚球星、最佳位置、转会身价与重伤机制**：采用 `F2-CliffSafe` 算法（保留原版单脚折扣，同时消除惯用脚 `< 20` 的双倍加权断崖），并通过 Win64 SEH 返回地址过滤，针对各平台已验证的 5 处返回 RVA——年度最佳位置重算（Steam `0x37C61D7` / XGP `0x343E872`）、位置训练推荐（Steam `0x17711F2` / XGP `0x161F26A`）以及重伤永久降 CA 全部三处（Steam `0x2F93AF5` / `0x2F93B4E` / `0x2F95435`，XGP `0x2CB7728` / `0x2CB778D` / `0x2CBA139`）——自动透传原版真实双脚，绝不误判最佳位置、污染转会身价或导致重伤多扣 CA。
-- **零漂移锁脚**：属性分配器 Hook（Steam `0x17BC2D0` / Xbox PC Game Pass `0x1664E90`）会先用真实双脚预解析最佳位置（`+0x270`），再强制锁定原生双脚微调（`param_3 = 1`），并用 RAII 守卫保护 `player + 0x1B8` 临时双脚修正，全程在栈上影子副本执行并仅写回非双脚属性槽位（`15..38` 与 `41..68`），绝不覆盖球员真实的左右脚与位置熟练度。
+- **零误伤单脚球星、最佳位置、转会身价与重伤机制**：采用 `F2-CliffSafe` 算法（保留原版单脚折扣，同时消除惯用脚 `< 20` 的双倍加权断崖），并通过 Win64 SEH 返回地址过滤，在每个版本的 5 处返回 RVA 保留原版按真实双脚计算的 RCA。以下依次为年度最佳位置（`best_pos`）重算、位置训练推荐，以及重伤永久降 CA 的三处地址：
+  - Steam `27.2.1`：`0x37C6547`、`0x1771632`、`0x2F93E65` / `0x2F93EBE` / `0x2F957A5`
+  - Steam `27.2.0`：`0x37C61D7`、`0x17711F2`、`0x2F93AF5` / `0x2F93B4E` / `0x2F95435`
+  - XGP `27.2.0`：`0x343E872`、`0x161F26A`、`0x2CB7728` / `0x2CB778D` / `0x2CBA139`
+- **零漂移锁脚**：属性分配器 Hook（Steam `27.2.1`：`0x17BC710`；Steam `27.2.0`：`0x17BC2D0`；XGP `27.2.0`：`0x1664E90`）会先用真实双脚预解析最佳位置（`+0x270`），再强制锁定原生双脚微调（`param_3 = 1`），并用 RAII 守卫保护 `player + 0x1B8` 临时双脚修正，全程在栈上影子副本执行并仅写回非双脚属性槽位（`15..38` 与 `41..68`），绝不覆盖球员真实的左右脚与位置熟练度。
 - **100% 存档安全、随时可卸**：不修改 `.fm` 存档结构；日后随时删除插件目录，存档照常载入、绝不坏档，多出来的属性会在下个月度更新日自然回落至原版平衡值。
 - **与其他热门 FM27 插件完全共存**：
   - **[FM27 Engine Tuner](https://github.com/aa66609/fm27-engine-tuner)**：不写入越界属性、不扣减存档 CA，绝不触发 Engine Tuner 安全自动停用锁或导致球星分档降级。
-  - **实时修改器（如 `fm27-studio`）**：仅 Hook Steam `0x17B2410` + `0x17BC2D0` / XGP `0x165A1A0` + `0x1664E90`（主动避开内层分配器核心 `0x17B6040` / `0x165DC80`），与全部现有 Hook 零冲突。
+  - **实时修改器（如 `fm27-studio`）**：为避免 Hook 冲突，仅拦截 RCA 计算函数与分配器外层函数，不碰内层分配器核心：
+    - Steam `27.2.1`：`0x17B2850` + `0x17BC710`（避开 `0x17B6480`）
+    - Steam `27.2.0`：`0x17B2410` + `0x17BC2D0`（避开 `0x17B6040`）
+    - XGP `27.2.0`：`0x165A1A0` + `0x1664E90`（避开 `0x165DC80`）
   - **界面皮肤（如 `Jonukas Skin Enhanced`）**：零前置依赖、零快捷键冲突。
 - **严格多版本校验机制**：仅在 `game_plugin.dll` 的 PE `(TimeDateStamp, SizeOfImage)` 匹配已验证平台配置，**且**两处逐版本 19 字节函数入口完全吻合时才安装 Hook；游戏大版本更新或遇到未适配版本时自动安全停用，防止闪退：
 
-| 支持平台（`27.2.0+2531741`） | PE `TimeDateStamp` | PE `SizeOfImage` | 原生 Hook（RCA + 分配器） | 已验证构建配置 |
+| 平台与游戏版本 | PE `TimeDateStamp` | PE `SizeOfImage` | 原生 Hook（RCA + 分配器） | 已验证构建配置 |
 |---|---|---|---|---|
-| **Steam** | `0x6B132166` | `0x17FCC000` | `0x17B2410` + `0x17BC2D0` | 逐版本 19B 入口、5 处透传位点、14 组 `scope.rs` RVA |
-| **Xbox PC Game Pass（XGP / Microsoft Store）** | `0x6B1323E5` | `0x17587000` | `0x165A1A0` + `0x1664E90` | 逐版本 19B 入口、5 处已验证 XGP 透传位点、14 组已验证 XGP `scope.rs` RVA |
+| **Steam (`27.2.1+2536568`)** | `0x6B1BD38E` | `0x188FF000` | `0x17B2850` + `0x17BC710` | 逐版本 19B 入口、5 处透传位点、14 组 `scope.rs` RVA |
+| **Steam (`27.2.0+2531741`)** | `0x6B132166` | `0x17FCC000` | `0x17B2410` + `0x17BC2D0` | 逐版本 19B 入口、5 处透传位点、14 组 `scope.rs` RVA |
+| **Xbox PC Game Pass (`27.2.0+2531741`)** | `0x6B1323E5` | `0x17587000` | `0x165A1A0` + `0x1664E90` | 逐版本 19B 入口、5 处已验证 XGP 透传位点、14 组已验证 XGP `scope.rs` RVA |
 
 ---
 
@@ -154,8 +163,8 @@ fm27-foot-ca-free/
 │   ├── README.ko.md                   # 韩语说明
 │   └── README.ja.md                   # 日语说明
 ├── crates/
-│   ├── core/                          # fm27-foot-ca-core：配置解析与 F2-CliffSafe 数学核心
-│   └── native-hook/                   # fm27-foot-ca-hook (cdylib -> fm27_foot_ca_hook.dll；Steam/XGP profiles.rs)
+│   ├── core/                          # fm27-foot-ca-core：配置解析、F2-CliffSafe 数学核心与 Steam/XGP 配置（src/profiles.rs）
+│   └── native-hook/                   # fm27-foot-ca-hook (cdylib -> fm27_foot_ca_hook.dll)
 ├── plugin/                            # .NET 6 C# BepInEx 6 (IL2CPP) 加载器 (-> FM27FootCaFree.dll)
 ├── presets/                           # 内置 full / mild / observe 配置模板
 ├── assets/docs/                       # 文档横幅与封面素材
@@ -173,9 +182,9 @@ powershell -ExecutionPolicy Bypass -File .\scripts\build-release.ps1
 ```
 
 构建产物输出至 `dist/`：
-- `dist/FM27FootCaFree-v1.1.0-full-1of20-win64.zip`
-- `dist/FM27FootCaFree-v1.1.0-mild-10of20-win64.zip`
-- `dist/FM27FootCaFree-v1.1.0-all-in-one-win64.zip`
+- `dist/FM27FootCaFree-v1.2.0-full-1of20-win64.zip`
+- `dist/FM27FootCaFree-v1.2.0-mild-10of20-win64.zip`
+- `dist/FM27FootCaFree-v1.2.0-all-in-one-win64.zip`
 - `dist/SHA256SUMS.txt`
 
 ## 协议与免责声明

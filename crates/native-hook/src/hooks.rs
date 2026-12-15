@@ -1,4 +1,4 @@
-//! Thin imperative shell for the FM27 `27.2.0+2531741` (Steam & Xbox Game Pass) 2-hook native
+//! Thin imperative shell for the FM27 `27.2.x` (Steam & Xbox Game Pass) 2-hook native
 //! runtime (RCA solver + allocator wrapper). All pure math, policy, and profile data lives in
 //! `fm27_foot_ca_core`.
 

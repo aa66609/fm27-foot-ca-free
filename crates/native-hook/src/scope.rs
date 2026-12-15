@@ -1,4 +1,4 @@
-//! Verified FM27 `27.2.0+2531741` (Steam & Xbox Game Pass) player identity & `HumanClub`
+//! Verified FM27 `27.2.x` (Steam & Xbox Game Pass) player identity & `HumanClub`
 //! playing-club resolution (`Opt-D`: 20 -> 6/7 VQs, zero TLS cache — `F-02` = 0/70 stale).
 //!
 //! - **Zero-VQ static BSS read** of `*(base + profile.current_human_person)` (verified at install).
@@ -605,6 +605,14 @@ mod tests {
     #[test]
     fn resolves_playing_club_for_xgp_27_2_0_profile() {
         assert_playing_club_resolution_for_profile(&XGP_27_2_0.scope, &STEAM_27_2_0.scope);
+    }
+
+    #[test]
+    fn resolves_playing_club_for_steam_27_2_1_profile() {
+        use fm27_foot_ca_core::profiles::STEAM_27_2_1;
+
+        assert_playing_club_resolution_for_profile(&STEAM_27_2_1.scope, &STEAM_27_2_0.scope);
+        assert_playing_club_resolution_for_profile(&STEAM_27_2_1.scope, &XGP_27_2_0.scope);
     }
 
     #[test]

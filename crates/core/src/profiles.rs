@@ -1,15 +1,15 @@
 //! Verified FM27 `game_plugin.dll` build profiles (`BuildProfile` + `ScopeProfile`).
 //!
 //! Pure, platform-independent data & fail-closed PE `(TimeDateStamp, SizeOfImage)` matching:
-//! each supported distribution (`Steam`, `Xbox Game Pass`) carries all 21 verified RVAs,
+//! each supported build (`Steam`, `Xbox Game Pass`) carries all 21 verified RVAs,
 //! exact 19-byte function prologues, 5 RCA passthrough return-address RVAs, and 14 `HumanClub`
 //! global/RTTI vtable RVAs.
 
 /// Length in bytes of the RIP-independent x86-64 prologue replaced by `PreparedTrampoline`.
 pub const TRAMPOLINE_PROLOGUE_LEN: usize = 19;
 
-/// Shared verified `27.2.0` RCA solver prologue (`8× push` + `sub rsp, 0x468`), byte-identical
-/// on Steam and Xbox Game Pass.
+/// Verified RCA solver prologue (`8× push` + `sub rsp, 0x468`), byte-identical across
+/// Steam 27.2.0/27.2.1 and Xbox Game Pass 27.2.0.
 const PROLOGUE_RCA_27_2_0: [u8; TRAMPOLINE_PROLOGUE_LEN] = [
     0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x81, 0xEC, 0x68,
     0x04, 0x00, 0x00,
@@ -185,8 +185,47 @@ pub const XGP_27_2_0: BuildProfile = BuildProfile {
     },
 };
 
+/// Verified FM27 `27.2.1+2536568` Steam (`game_plugin.dll` `TS=0x6B1BD38E`, `SOI=0x188FF000`).
+pub const STEAM_27_2_1: BuildProfile = BuildProfile {
+    id: "steam-27.2.1",
+    display_name: "FM27 27.2.1 (Steam)",
+    pe_timestamp: 0x6B1B_D38E,
+    size_of_image: 0x188F_F000,
+    rva_rca_solver: 0x017B_2850,
+    rva_alloc_wrapper: 0x017B_C710,
+    prologue_rca: PROLOGUE_RCA_27_2_0,
+    // 8× push + `sub rsp, 0x1A8`
+    prologue_alloc: [
+        0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x81, 0xEC,
+        0xA8, 0x01, 0x00, 0x00,
+    ],
+    rca_passthrough_ret_rvas: [
+        0x037C_6547, // player_dev_loop annual best_pos (+0x270) recalc
+        0x0177_1632, // position-retraining recommendation ranking
+        0x02F9_3E65, // severe-injury RCA_before (GK)
+        0x02F9_3EBE, // severe-injury RCA_before (outfield loop)
+        0x02F9_57A5, // severe-injury RCA_after - RCA_before
+    ],
+    scope: ScopeProfile {
+        current_human_person: 0x058C_AE40,
+        human_vtable: 0x04E7_CFE8,
+        team_vtable: 0x04E9_E6B8,
+        club_vtable: 0x04E9_7948,
+        player_vtable: 0x04EE_6638,
+        player_person_vtable: 0x04EE_6B68,
+        player_staff_vtable: 0x0514_2848,
+        player_staff_person_vtable: 0x0514_2D78,
+        full_vtable: 0x04CB_6E48,
+        basic_vtable: 0x04CB_73B8,
+        loan_vtable: 0x04F8_5D08,
+        trial_vtable: 0x04E5_CDB8,
+        youth_trial_vtable: 0x04F7_0D88,
+        b_club_vtable: 0x0512_9D58,
+    },
+};
+
 /// All supported `game_plugin.dll` builds, matched fail-closed by exact `(TimeDateStamp, SizeOfImage)`.
-pub const PROFILES: &[BuildProfile] = &[STEAM_27_2_0, XGP_27_2_0];
+pub const PROFILES: &[BuildProfile] = &[STEAM_27_2_0, XGP_27_2_0, STEAM_27_2_1];
 
 /// Backwards-compatible alias for [`PROFILES`].
 pub const SUPPORTED_BUILDS: &[BuildProfile] = PROFILES;
@@ -240,33 +279,38 @@ mod tests {
 
     #[test]
     fn select_profile_matches_steam_and_xgp_and_rejects_cross_pairs_and_mismatches() {
+        assert_eq!(PROFILES, &[STEAM_27_2_0, XGP_27_2_0, STEAM_27_2_1]);
+
         let steam = select_profile(0x6B13_2166, 0x17FC_C000).expect("steam profile");
         assert_eq!(steam.id, "steam-27.2.0");
         assert_eq!(steam.display_name, "FM27 27.2.0 (Steam)");
         assert_eq!(*steam, STEAM_27_2_0);
-        assert_eq!(find_build_profile(0x6B13_2166, 0x17FC_C000), Some(steam));
 
         let xgp = select_profile(0x6B13_23E5, 0x1758_7000).expect("xgp profile");
         assert_eq!(xgp.id, "xgp-27.2.0");
         assert_eq!(xgp.display_name, "FM27 27.2.0 (Xbox Game Pass)");
         assert_eq!(*xgp, XGP_27_2_0);
 
-        // Cross-paired (TS, SOI) MUST be rejected!
-        assert!(select_profile(STEAM_27_2_0.pe_timestamp, XGP_27_2_0.size_of_image).is_none());
-        assert!(select_profile(XGP_27_2_0.pe_timestamp, STEAM_27_2_0.size_of_image).is_none());
+        let steam_2721 = select_profile(0x6B1B_D38E, 0x188F_F000).expect("steam 27.2.1 profile");
+        assert_eq!(steam_2721.id, "steam-27.2.1");
+        assert_eq!(steam_2721.display_name, "FM27 27.2.1 (Steam)");
+        assert_eq!(*steam_2721, STEAM_27_2_1);
 
-        // Unknown / perturbed builds MUST be rejected!
         assert!(select_profile(0, 0).is_none());
-        assert!(
-            select_profile(STEAM_27_2_0.pe_timestamp + 1, STEAM_27_2_0.size_of_image).is_none()
-        );
-        assert!(
-            select_profile(XGP_27_2_0.pe_timestamp, XGP_27_2_0.size_of_image + 0x1000).is_none()
-        );
+        for p in PROFILES {
+            assert_eq!(find_build_profile(p.pe_timestamp, p.size_of_image), Some(p));
+            assert!(select_profile(p.pe_timestamp + 1, p.size_of_image).is_none());
+            assert!(select_profile(p.pe_timestamp, p.size_of_image + 0x1000).is_none());
+            for q in PROFILES {
+                if p != q {
+                    assert!(select_profile(p.pe_timestamp, q.size_of_image).is_none());
+                }
+            }
+        }
     }
 
     #[test]
-    fn profiles_have_42_unique_disjoint_aligned_in_bounds_rvas() {
+    fn profiles_have_63_unique_disjoint_aligned_in_bounds_rvas() {
         let mut seen_pe = HashSet::new();
         let mut seen_ids = HashSet::new();
         let mut global_rvas = HashSet::new();
@@ -309,7 +353,8 @@ mod tests {
                 );
             }
         }
-        assert_eq!(global_rvas.len(), 42);
+        assert_eq!(PROFILES.len(), 3);
+        assert_eq!(global_rvas.len(), PROFILES.len() * 21);
     }
 
     #[test]
@@ -330,6 +375,10 @@ mod tests {
             assert_eq!(alloc_frame % 16, 8, "unaligned alloc frame in {}", p.id);
         }
 
+        assert_eq!(STEAM_27_2_1.prologue_rca, STEAM_27_2_0.prologue_rca);
+        assert_eq!(STEAM_27_2_1.prologue_alloc, STEAM_27_2_0.prologue_alloc);
+        assert_eq!(STEAM_27_2_1.prologue_alloc[15], 0xA8);
+        assert_eq!(&STEAM_27_2_1.prologue_alloc[16..19], &[0x01, 0x00, 0x00]);
         assert_eq!(STEAM_27_2_0.prologue_rca, XGP_27_2_0.prologue_rca);
         assert_eq!(STEAM_27_2_0.prologue_alloc[15], 0xA8);
         assert_eq!(XGP_27_2_0.prologue_alloc[15], 0x98);
@@ -341,28 +390,20 @@ mod tests {
     #[test]
     fn passthrough_filter_matches_exact_five_sites_per_profile_and_never_underflows() {
         let base = 0x1_8000_0000usize;
-        for &rva in &STEAM_27_2_0.rca_passthrough_ret_rvas {
-            assert!(should_passthrough_rca_caller(
-                &STEAM_27_2_0,
-                base,
-                base + rva
-            ));
-            assert!(!should_passthrough_rca_caller(
-                &XGP_27_2_0,
-                base,
-                base + rva
-            ));
-        }
-        for &rva in &XGP_27_2_0.rca_passthrough_ret_rvas {
-            assert!(should_passthrough_rca_caller(&XGP_27_2_0, base, base + rva));
-            assert!(!should_passthrough_rca_caller(
-                &STEAM_27_2_0,
-                base,
-                base + rva
-            ));
+        for p in PROFILES {
+            for &rva in &p.rca_passthrough_ret_rvas {
+                for q in PROFILES {
+                    assert_eq!(should_passthrough_rca_caller(q, base, base + rva), p == q);
+                }
+            }
+
+            // Underflow & boundary caller addresses MUST safely return false.
+            for ret in [0usize, 1, base - 16, base - 1, base, usize::MAX] {
+                assert!(!should_passthrough_rca_caller(p, base, ret));
+            }
         }
 
-        // UI/IGE RCA preview & monthly growth cap MUST NOT be passed through in either build.
+        // UI/IGE RCA preview & monthly growth cap MUST NOT be passed through in any build.
         for rva in [0x16D_773A, 0x37D_1BFC, 0x37D_1C36] {
             assert!(!should_passthrough_rca_caller(
                 &STEAM_27_2_0,
@@ -377,20 +418,21 @@ mod tests {
                 base + rva
             ));
         }
-
-        // Underflow & boundary caller addresses MUST safely return false.
-        for &ret in &[0usize, 1, base - 16, base - 1, base, usize::MAX] {
-            assert!(!should_passthrough_rca_caller(&STEAM_27_2_0, base, ret));
-            assert!(!should_passthrough_rca_caller(&XGP_27_2_0, base, ret));
+        for rva in [0x016D_7B7A, 0x016D_7BB4, 0x037D_1F6C, 0x037D_1FA6] {
+            assert!(!should_passthrough_rca_caller(
+                &STEAM_27_2_1,
+                base,
+                base + rva
+            ));
         }
     }
 
     #[test]
-    fn sanity_check_27_2_0_only_mi_vtable_deltas_not_runtime_derivation_rules() {
-        // Stage-3 adjudication: `+0x530` and `+0x570` are strictly 27.2.0-specific linker-layout
-        // sanity checks (`.?AVCONTRACT@db@@` sits inside the `+0x570` gap!). NEVER derive vtables
+    fn sanity_check_27_2_x_only_mi_vtable_deltas_not_runtime_derivation_rules() {
+        // `+0x530` and `+0x570` are build-specific linker-layout sanity checks only
+        // (`.?AVCONTRACT@db@@` sits inside the `+0x570` gap!). NEVER derive vtables
         // via fixed deltas in runtime code.
-        for p in PROFILES {
+        for p in &[STEAM_27_2_0, XGP_27_2_0, STEAM_27_2_1] {
             let s = &p.scope;
             assert_eq!(
                 s.player_person_vtable.checked_sub(s.player_vtable),

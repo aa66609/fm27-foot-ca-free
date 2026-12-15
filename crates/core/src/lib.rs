@@ -1,4 +1,4 @@
-//! Pure-Rust FM27 `27.2.0+2531741` Foot-Free CA functional core:
+//! Pure-Rust FM27 `27.2.x` Foot-Free CA functional core:
 //! strict configuration & atomic bit-packing, F2-CliffSafe decision math, pure runtime policy,
 //! and verified Steam / Xbox Game Pass build profiles. Zero `unsafe`, zero third-party deps.
 
