@@ -327,7 +327,7 @@ pub fn is_bpd_in_human_club(profile: &ScopeProfile, base: usize, bpd_ptr: usize)
 #[cfg(test)]
 mod tests {
     use super::*;
-    use fm27_foot_ca_core::profiles::{STEAM_27_2_0, XGP_27_2_0};
+    use fm27_foot_ca_core::profiles::{STEAM_27_2_0, STEAM_27_2_1, XGP_27_2_0, XGP_27_2_1};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn resolve_human_club(profile: &ScopeProfile, base: usize) -> Option<usize> {
@@ -609,10 +609,15 @@ mod tests {
 
     #[test]
     fn resolves_playing_club_for_steam_27_2_1_profile() {
-        use fm27_foot_ca_core::profiles::STEAM_27_2_1;
-
         assert_playing_club_resolution_for_profile(&STEAM_27_2_1.scope, &STEAM_27_2_0.scope);
         assert_playing_club_resolution_for_profile(&STEAM_27_2_1.scope, &XGP_27_2_0.scope);
+    }
+
+    #[test]
+    fn resolves_playing_club_for_xgp_27_2_1_profile() {
+        assert_playing_club_resolution_for_profile(&XGP_27_2_1.scope, &STEAM_27_2_0.scope);
+        assert_playing_club_resolution_for_profile(&XGP_27_2_1.scope, &XGP_27_2_0.scope);
+        assert_playing_club_resolution_for_profile(&XGP_27_2_1.scope, &STEAM_27_2_1.scope);
     }
 
     #[test]

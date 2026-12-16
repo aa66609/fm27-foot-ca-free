@@ -4,7 +4,7 @@
 //! Covers bugfix genealogy & counterexamples: `R2-01..R2-11`, `G-01..G-30`, `B3`, `A6`, `M1`/`M3`/`M4`,
 //! `CE-1`, `CE-4`, `CE-6`, `CE-9`, `CE-10`, `CE-12`, and `F-05`.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use fm27_foot_ca_core::math::{
     ATTR_BLOCK_LEN, ATTR_IDX_LEFT_FOOT, ATTR_IDX_RIGHT_FOOT, AllocatorFootPlan, BPD_ATTRS_OFFSET,
@@ -19,8 +19,8 @@ use fm27_foot_ca_core::policy::{
     resolve_best_pos, should_try_alt_shadow,
 };
 use fm27_foot_ca_core::profiles::{
-    PROFILES, STEAM_27_2_0, STEAM_27_2_1, TRAMPOLINE_PROLOGUE_LEN, XGP_27_2_0, find_build_profile,
-    format_supported_builds, select_profile, should_passthrough_rca_caller,
+    PROFILES, STEAM_27_2_0, STEAM_27_2_1, TRAMPOLINE_PROLOGUE_LEN, XGP_27_2_0, XGP_27_2_1,
+    find_build_profile, format_supported_builds, select_profile, should_passthrough_rca_caller,
 };
 use fm27_foot_ca_core::{
     DEFAULT_FULL_CFG, DEFAULT_MILD_CFG, FootCaConfig, FootCaMode, FootCaScope, MAX_RAW_FOOT,
@@ -486,6 +486,56 @@ fn golden_verified_27_2_1_steam_identity_prologues_and_rvas_f05() {
             0x04E5_CDB8,
             0x04F7_0D88,
             0x0512_9D58,
+        ]
+    );
+}
+
+#[test]
+fn golden_verified_27_2_1_xgp_identity_prologues_and_rvas_f05() {
+    assert_eq!(XGP_27_2_1.id, "xgp-27.2.1");
+    assert_eq!(XGP_27_2_1.display_name, "FM27 27.2.1 (Xbox Game Pass)");
+    assert_eq!(XGP_27_2_1.pe_timestamp, 0x6B1B_D113);
+    assert_eq!(XGP_27_2_1.size_of_image, 0x178F_4000);
+    assert_eq!(
+        XGP_27_2_1.prologue_rca,
+        [
+            0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x81,
+            0xEC, 0x68, 0x04, 0x00, 0x00,
+        ]
+    );
+    assert_eq!(
+        XGP_27_2_1.prologue_alloc,
+        [
+            0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x81,
+            0xEC, 0x98, 0x01, 0x00, 0x00,
+        ]
+    );
+    assert_eq!(XGP_27_2_1.rva_rca_solver, 0x0165_B3E0);
+    assert_eq!(XGP_27_2_1.rva_alloc_wrapper, 0x0166_60D0);
+    assert_eq!(
+        XGP_27_2_1.all_rvas(),
+        [
+            0x0165_B3E0,
+            0x0166_60D0,
+            0x0343_FA12,
+            0x0162_04AA,
+            0x02CB_88C8,
+            0x02CB_892D,
+            0x02CB_B2D9,
+            0x0544_F1D0,
+            0x04AA_8AD8,
+            0x04AC_4AD8,
+            0x04AB_FE78,
+            0x04AF_8408,
+            0x04AF_8938,
+            0x04CF_C978,
+            0x04CF_CEA8,
+            0x048F_6948,
+            0x048F_6EB8,
+            0x04B8_C408,
+            0x04A8_A8C8,
+            0x04B7_B068,
+            0x04CE_62B8,
         ]
     );
 }
@@ -1105,18 +1155,28 @@ proptest! {
 
 #[test]
 fn profiles_all_rvas_bounds_alignment_and_disjointness() {
-    let mut global_rvas = HashSet::new();
+    let mut global_rvas = HashMap::new();
+    let mut shared_rvas = HashSet::new();
+    let mut hook_rvas = HashSet::new();
+    let mut passthrough_rvas = HashSet::new();
     let mut pe_ids = HashSet::new();
+    let mut ids = HashSet::new();
     let formatted = format_supported_builds();
 
     for profile in PROFILES {
         assert!(pe_ids.insert((profile.pe_timestamp, profile.size_of_image)));
+        assert!(ids.insert(profile.id));
         assert!(formatted.contains(profile.id));
         assert!(formatted.contains(profile.display_name));
 
         let soi = profile.size_of_image as usize;
-        assert_eq!(profile.rva_rca_solver & 15, 0);
-        assert_eq!(profile.rva_alloc_wrapper & 15, 0);
+        for rva in [profile.rva_rca_solver, profile.rva_alloc_wrapper] {
+            assert_eq!(rva & 15, 0);
+            assert!(hook_rvas.insert(rva));
+        }
+        for rva in profile.rca_passthrough_ret_rvas {
+            assert!(passthrough_rvas.insert(rva));
+        }
 
         let rvas = profile.all_rvas();
         assert_eq!(rvas.len(), 21);
@@ -1124,19 +1184,29 @@ fn profiles_all_rvas_bounds_alignment_and_disjointness() {
         for &rva in &rvas {
             assert!(rva > 0 && rva + TRAMPOLINE_PROLOGUE_LEN <= soi);
             assert!(local.insert(rva));
-            assert!(global_rvas.insert(rva));
+            if let Some(first) = global_rvas.insert(rva, profile.id) {
+                assert_eq!((first, profile.id), ("xgp-27.2.0", "xgp-27.2.1"));
+                assert!(shared_rvas.insert(rva));
+            }
         }
+        assert_eq!(local.len(), 21);
 
         for &scope_rva in &profile.scope.all_rvas() {
             assert_eq!(scope_rva & 7, 0);
         }
     }
-    assert_eq!(PROFILES.len(), 3);
-    assert_eq!(global_rvas.len(), PROFILES.len() * 21);
+    assert_eq!(PROFILES.len(), 4);
+    assert_eq!(hook_rvas.len(), 8);
+    assert_eq!(passthrough_rvas.len(), 20);
+    assert!(hook_rvas.is_disjoint(&passthrough_rvas));
+    let unchanged = [0x048F_6948, 0x048F_6EB8, 0x0544_F1D0];
+    assert_eq!(shared_rvas, HashSet::from(unchanged));
+    assert_eq!(global_rvas.len(), 81);
     assert_ne!(STEAM_27_2_0.prologue_alloc, XGP_27_2_0.prologue_alloc);
     assert_eq!(STEAM_27_2_0.prologue_alloc[15], 0xA8);
     assert_eq!(STEAM_27_2_1.prologue_alloc[15], 0xA8);
     assert_eq!(XGP_27_2_0.prologue_alloc[15], 0x98);
+    assert_eq!(XGP_27_2_1.prologue_alloc[15], 0x98);
 }
 
 proptest! {
@@ -1174,12 +1244,14 @@ proptest! {
             1 => Just(0x6B13_2166u32),
             1 => Just(0x6B13_23E5u32),
             1 => Just(0x6B1B_D38Eu32),
+            1 => Just(0x6B1B_D113u32),
             4 => any::<u32>(),
         ],
         soi in prop_oneof![
             1 => Just(0x17FC_C000u32),
             1 => Just(0x1758_7000u32),
             1 => Just(0x188F_F000u32),
+            1 => Just(0x178F_4000u32),
             4 => any::<u32>(),
         ],
     ) {
@@ -1192,6 +1264,8 @@ proptest! {
             Some(&XGP_27_2_0)
         } else if ts == 0x6B1B_D38E && soi == 0x188F_F000 {
             Some(&STEAM_27_2_1)
+        } else if ts == 0x6B1B_D113 && soi == 0x178F_4000 {
+            Some(&XGP_27_2_1)
         } else {
             None
         };

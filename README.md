@@ -1,8 +1,10 @@
-# FM27 Foot-Free CA (`v1.2.0`)
+# FM27 Foot-Free CA (`v1.2.1`)
 
 **English** · [繁體中文](docs/README.zh-TW.md) · [简体中文](docs/README.zh-CN.md) · [한국어](docs/README.ko.md) · [日本語](docs/README.ja.md)
 
-An open-source BepInEx 6 native plugin for **Football Manager 27 (Steam `27.2.1+2536568` and `27.2.0+2531741`; Xbox PC Game Pass `27.2.0+2531741`)** that removes (or lowers) the Current Ability (CA) attribute budget eaten up by left/right foot ratings. It leaves one-footed stars untouched, never reduces or directly rewrites saved CA, and ships with two built-in presets (**Full 1/20** and **Mild 10/20**) that hot-reload in ~1 second without restarting the game.
+The same DLL includes four verified build profiles and fully supports **Football Manager 27 `27.2.1+2536568` and `27.2.0+2531741` on both Steam and Xbox PC Game Pass**.
+
+FM27 Foot-Free CA is an open-source BepInEx 6 native plugin that removes (or lowers) the Current Ability (CA) attribute budget eaten up by left/right foot ratings. It leaves one-footed stars untouched, never reduces or directly rewrites saved CA, and ships with two built-in presets (**Full 1/20** and **Mild 10/20**) that hot-reload in ~1 second without restarting the game.
 
 ![FM27 Foot-Free CA — Zero Weak-Foot CA Tax](assets/docs/banner-hero.png)
 
@@ -43,9 +45,9 @@ Edit `foot_ca_free.cfg` at any time — changes hot-reload within ~1 second whil
 
 ```mermaid
 flowchart LR
-    A["game_plugin.dll (FM 27.2.1 / 27.2.0 Steam & 27.2.0 XGP)"] --> B["Multi-Build PE (TS, SOI) + Per-Build 19B Prologue Gate"]
-    B --> C["RCA Solver Hook (0x17B2850 / 0x17B2410 / 0x165A1A0)"]
-    B --> D["Allocator Hook (0x17BC710 / 0x17BC2D0 / 0x1664E90)"]
+    A["game_plugin.dll (Steam 27.2.1 / 27.2.0 & XGP 27.2.1 / 27.2.0)"] --> B["Multi-Build PE (TS, SOI) + Per-Build 19B Prologue Gate"]
+    B --> C["RCA Solver Hook (0x17B2850 / 0x17B2410 / 0x165B3E0 / 0x165A1A0)"]
+    B --> D["Allocator Hook (0x17BC710 / 0x17BC2D0 / 0x16660D0 / 0x1664E90)"]
 
     C --> E{"Caller Return-Address Filter"}
     E -->|"best_pos / Retraining / Severe Injury (5 sites)"| F["Pass Through Vanilla Real-Foot RCA"]
@@ -67,9 +69,9 @@ flowchart LR
    - **Steam**: `<SteamLibrary>\steamapps\common\Football Manager 27\`
    - **Xbox PC Game Pass (XGP / Microsoft Store)**: typically `<Drive>:\XboxGames\Football Manager 27\Content\` (where `fm.exe` lives — legacy locked `WindowsApps` installs cannot be modded).
 2. Download the release package you want from [Releases](https://github.com/aa66609/fm27-foot-ca-free/releases):
-   - **All-in-One Bundle** *(contains both presets)*: `FM27FootCaFree-v1.2.0-all-in-one-win64.zip` — open either `1_Full_1of20` or `2_Mild_10of20` and copy its `BepInEx` folder into your FM27 root directory.
-   - **Direct Extract — Full (`1/20`)**: `FM27FootCaFree-v1.2.0-full-1of20-win64.zip` — extract directly into your FM27 root directory.
-   - **Direct Extract — Mild (`10/20`)**: `FM27FootCaFree-v1.2.0-mild-10of20-win64.zip` — extract directly into your FM27 root directory.
+   - **All-in-One Bundle** *(contains both presets)*: `FM27FootCaFree-v1.2.1-all-in-one-win64.zip` — open either `1_Full_1of20` or `2_Mild_10of20` and copy its `BepInEx` folder into your FM27 root directory.
+   - **Direct Extract — Full (`1/20`)**: `FM27FootCaFree-v1.2.1-full-1of20-win64.zip` — extract directly into your FM27 root directory.
+   - **Direct Extract — Mild (`10/20`)**: `FM27FootCaFree-v1.2.1-mild-10of20-win64.zip` — extract directly into your FM27 root directory.
    *(Both editions contain the exact same DLLs and all preset templates in `presets\`; only the default `foot_ca_free.cfg` differs.)*
 3. Confirm the final directory layout looks like this:
    ```text
@@ -98,11 +100,13 @@ After launching FM27 and advancing a day or opening a player profile, check `<FM
 
 > **Steam `27.2.1`**: Expect `FM27 27.2.1 (Steam)` with `0x17b2850 + 0x17bc710` on the install line, then `Active [0x17bc710]` / `Active [0x17b2850]`.
 >
+> **Xbox PC Game Pass `27.2.1`**: Expect `FM27 27.2.1 (Xbox Game Pass)` with `0x165b3e0 + 0x16660d0` on the install line, then `Active [0x16660d0]` / `Active [0x165b3e0]`.
+>
 > **Xbox PC Game Pass `27.2.0`**: Expect `FM27 27.2.0 (Xbox Game Pass)` with `0x165a1a0 + 0x1664e90` (and `Active [0x1664e90]` / `Active [0x165a1a0]`). First-time launches on XGP (e.g., Xbox Live / Gaming Services sign-in or cold boot) can take longer before `game_plugin.dll` finishes loading; the hook worker waits up to **600s** (logging an informational notice after 60s) before timing out.
 
 | What you see | What it means & what to do |
 |---|---|
-| `Installed ... hooks` + `Active` (allocator / RCA):<br>Steam `27.2.1`: `0x17bc710` / `0x17b2850`<br>Steam `27.2.0`: `0x17bc2d0` / `0x17b2410`<br>XGP `27.2.0`: `0x1664e90` / `0x165a1a0` | Plugin is active and running normally. |
+| `Installed ... hooks` + `Active` (allocator / RCA):<br>Steam `27.2.1`: `0x17bc710` / `0x17b2850`<br>Steam `27.2.0`: `0x17bc2d0` / `0x17b2410`<br>XGP `27.2.1`: `0x16660d0` / `0x165b3e0`<br>XGP `27.2.0`: `0x1664e90` / `0x165a1a0` | Plugin is active and running normally. |
 | `mode=off` or `mode=observe` | Check `foot_ca_free.cfg` and set `mode full` or `mode mild` (takes effect within ~1 second). |
 | `Startup aborted due to config error` | Syntax error in `foot_ca_free.cfg` — copy a clean template from `presets\` and restart FM27. |
 | `unsupported game_plugin.dll build` or `prologue mismatch` | FM27 updated and shifted native code; hooks stayed safely disabled to prevent a crash. Check Releases for an updated build. |
@@ -115,7 +119,7 @@ After launching FM27 and advancing a day or opening a player profile, check `<FM
 > [!IMPORTANT]
 > **If you check players in an external editor such as FMRTE, seeing `Recommended CA` jump *above* `CA` (e.g. `+20–35 CA`) is NOT a bug — it is direct proof that Foot-Free CA is working!**
 
-External editors like **FMRTE** read raw attributes and real foot ratings from memory and compute `Recommended CA` with **their own built-in vanilla formula** — they do **not** call FM27's hooked native RCA solver (Steam `27.2.1`: `0x17B2850`; Steam `27.2.0`: `0x17B2410`; XGP `27.2.0`: `0x165A1A0`). Only FM27's built-in **In-Game Editor (IGE)** (with `scope global`) reads the hooked in-game RCA:
+External editors like **FMRTE** read raw attributes and real foot ratings from memory and compute `Recommended CA` with **their own built-in vanilla formula** — they do **not** call FM27's hooked native RCA solver (Steam `27.2.1`: `0x17B2850`; Steam `27.2.0`: `0x17B2410`; XGP `27.2.1`: `0x165B3E0`; XGP `27.2.0`: `0x165A1A0`). Only FM27's built-in **In-Game Editor (IGE)** (with `scope global`) reads the hooked in-game RCA:
 
 | Inspection Tool | Before a player's monthly rebalance (Day 1) | After attributes rebalance (Foot-Free CA active!) |
 |---|---|---|
@@ -132,14 +136,16 @@ External editors like **FMRTE** read raw attributes and real foot ratings from m
 - **Zero harm to one-footed stars, best positions, transfer values, or severe injuries**: `F2-CliffSafe` preserves vanilla one-footed discounts while fixing the `< 20` strong-foot double-weighting cliff. A Win64 SEH-annotated caller return-address filter passes untouched vanilla real-foot RCA to 5 return RVAs per build. In order: annual `best_pos` recalculation, position-retraining recommendations, and three sites for permanent CA loss after severe injury:
   - Steam `27.2.1`: `0x37C6547`, `0x1771632`, `0x2F93E65` / `0x2F93EBE` / `0x2F957A5`
   - Steam `27.2.0`: `0x37C61D7`, `0x17711F2`, `0x2F93AF5` / `0x2F93B4E` / `0x2F95435`
+  - XGP `27.2.1`: `0x343FA12`, `0x16204AA`, `0x2CB88C8` / `0x2CB892D` / `0x2CBB2D9`
   - XGP `27.2.0`: `0x343E872`, `0x161F26A`, `0x2CB7728` / `0x2CB778D` / `0x2CBA139`
-- **Zero foot drift**: The allocator hook (Steam `27.2.1`: `0x17BC710`; Steam `27.2.0`: `0x17BC2D0`; XGP `27.2.0`: `0x1664E90`) pre-resolves `best_pos` (`+0x270`) on real feet, locks native foot adjustments (`param_3 = 1`, `step/20 == 0`), guards temporary foot modifiers at `player + 0x1B8`, runs on a stack shadow copy, and writes back **only** the 52 non-foot attribute slots (`15–38` and `41–68`) — never touching real left/right foot ratings (`39–40`) or positional familiarity (`0–14`).
+- **Zero foot drift**: The allocator hook (Steam `27.2.1`: `0x17BC710`; Steam `27.2.0`: `0x17BC2D0`; XGP `27.2.1`: `0x16660D0`; XGP `27.2.0`: `0x1664E90`) pre-resolves `best_pos` (`+0x270`) on real feet, locks native foot adjustments (`param_3 = 1`, `step/20 == 0`), guards temporary foot modifiers at `player + 0x1B8`, runs on a stack shadow copy, and writes back **only** the 52 non-foot attribute slots (`15–38` and `41–68`) — never touching real left/right foot ratings (`39–40`) or positional familiarity (`0–14`).
 - **Save-file safe & cleanly removable**: Never modifies `.fm` save structure. Remove the plugin folder at any time and your save loads normally; extra attribute points settle back to vanilla equilibrium on the next monthly update.
 - **Coexists cleanly with other FM27 mods**:
   - **[FM27 Engine Tuner](https://github.com/aa66609/fm27-engine-tuner)**: Never writes out-of-range attributes or reduces saved CA, so it never trips Engine Tuner's safety latch or star-tier thresholds.
   - **Live editors (`fm27-studio`, etc.)**: To avoid hook overlap, the plugin hooks only the RCA solver and allocator wrapper, leaving the inner allocator core untouched:
     - Steam `27.2.1`: `0x17B2850` + `0x17BC710` (not `0x17B6480`)
     - Steam `27.2.0`: `0x17B2410` + `0x17BC2D0` (not `0x17B6040`)
+    - XGP `27.2.1`: `0x165B3E0` + `0x16660D0` (not `0x165EEC0`)
     - XGP `27.2.0`: `0x165A1A0` + `0x1664E90` (not `0x165DC80`)
   - **UI skins (`Jonukas Skin Enhanced`, etc.)**: Zero plugin dependencies and zero hotkey conflicts.
 - **Strict multi-build version gate**: Only installs hooks when `game_plugin.dll` matches a verified `(TimeDateStamp, SizeOfImage)` build profile **and** both exact per-build 19-byte function prologues. If a future game patch or unrecognized build shifts native code, hooks stay safely disabled instead of crashing:
@@ -147,6 +153,7 @@ External editors like **FMRTE** read raw attributes and real foot ratings from m
 | Platform & Game Build | PE `TimeDateStamp` | PE `SizeOfImage` | Native Hooks (RCA + Allocator) | Verified Build Profile |
 |---|---|---|---|---|
 | **Steam (`27.2.1+2536568`)** | `0x6B1BD38E` | `0x188FF000` | `0x17B2850` + `0x17BC710` | Per-build 19B prologues, 5 passthrough sites, 14 `scope.rs` RVAs |
+| **Xbox PC Game Pass (`27.2.1+2536568`)** | `0x6B1BD113` | `0x178F4000` | `0x165B3E0` + `0x16660D0` | Per-build 19B prologues, 5 verified XGP passthrough sites, 14 verified XGP `scope.rs` RVAs |
 | **Steam (`27.2.0+2531741`)** | `0x6B132166` | `0x17FCC000` | `0x17B2410` + `0x17BC2D0` | Per-build 19B prologues, 5 passthrough sites, 14 `scope.rs` RVAs |
 | **Xbox PC Game Pass (`27.2.0+2531741`)** | `0x6B1323E5` | `0x17587000` | `0x165A1A0` + `0x1664E90` | Per-build 19B prologues, 5 verified XGP passthrough sites, 14 verified XGP `scope.rs` RVAs |
 
@@ -184,9 +191,9 @@ powershell -ExecutionPolicy Bypass -File .\scripts\build-release.ps1
 ```
 
 Outputs are written to `dist/`:
-- `dist/FM27FootCaFree-v1.2.0-full-1of20-win64.zip`
-- `dist/FM27FootCaFree-v1.2.0-mild-10of20-win64.zip`
-- `dist/FM27FootCaFree-v1.2.0-all-in-one-win64.zip`
+- `dist/FM27FootCaFree-v1.2.1-full-1of20-win64.zip`
+- `dist/FM27FootCaFree-v1.2.1-mild-10of20-win64.zip`
+- `dist/FM27FootCaFree-v1.2.1-all-in-one-win64.zip`
 - `dist/SHA256SUMS.txt`
 
 ## License & disclaimer
